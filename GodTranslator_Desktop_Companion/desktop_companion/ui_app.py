@@ -4,7 +4,7 @@ import queue
 import subprocess
 import threading
 from pathlib import Path
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, simpledialog
 from urllib.parse import urlsplit
 
 from . import APP_NAME, APP_VERSION
@@ -57,6 +57,7 @@ class DesktopCompanionApp:
         self.events: queue.Queue[str] = queue.Queue()
         self.discovery_results: queue.Queue = queue.Queue()
         self.discovery_active = False
+        self.sign_in_active = False
         self.download_snapshot = ()
         self.upload_snapshot = ()
         self.recovery_request = None
@@ -181,8 +182,7 @@ class DesktopCompanionApp:
 
     def show_sync_center(self) -> None:
         self._clear("Sync", "Connect to the website, preview uploads, execute imports, and review recent sync activity.")
-        profiles = self.store.connection_profiles()
-        profile = profiles[0]
+        profile = self.sync.profile()
         snapshot = self.sync.center_snapshot()
         self._metrics([
             ("Connected website", snapshot["connected_website"]),
@@ -198,12 +198,16 @@ class DesktopCompanionApp:
         form = self.ctk.CTkFrame(self.body)
         form.grid(row=1, column=0, sticky="ew", pady=8)
         self.sync_url = self._entry(form, "Website URL", 0, 0, default=profile.base_url)
-        self.sync_token = self._entry(form, "Manual bearer token (kept in memory only)", 1, 0, default=profile.auth_token, show="*")
+        self.sync_state_label = self.ctk.CTkLabel(form, text=self.sync_status_text(), anchor="w", wraplength=570)
+        self.sync_state_label.grid(row=0, column=1, sticky="ew", padx=8, pady=8)
+        self.ctk.CTkButton(form, text="Sign in as Admin", command=self.sign_in_admin).grid(row=1, column=0, sticky="ew", padx=8, pady=8)
+        self.ctk.CTkButton(form, text="Sign out", command=self.sign_out_admin).grid(row=1, column=1, sticky="ew", padx=8, pady=8)
         self.ctk.CTkButton(form, text="Remember Website", command=self.remember_website).grid(row=2, column=0, sticky="ew", padx=8, pady=8)
         self.ctk.CTkButton(form, text="Test Connection", command=self.test_connection).grid(row=2, column=1, sticky="ew", padx=8, pady=8)
-        self.ctk.CTkButton(form, text="Authenticate", command=self.check_authentication).grid(row=3, column=0, sticky="ew", padx=8, pady=8)
-        self.ctk.CTkButton(form, text="Upload Pack", command=self.select_pack_for_upload).grid(row=3, column=1, sticky="ew", padx=8, pady=8)
-        self.ctk.CTkButton(form, text="Manual Sync", command=self.refresh_sync_status).grid(row=4, column=0, sticky="ew", padx=8, pady=8)
+        self.ctk.CTkButton(form, text="Upload Pack", command=self.select_pack_for_upload).grid(row=3, column=0, sticky="ew", padx=8, pady=8)
+        self.ctk.CTkButton(form, text="Manual Sync", command=self.refresh_sync_status).grid(row=3, column=1, sticky="ew", padx=8, pady=8)
+        self.sync_token = self._entry(form, "Manual bearer token (kept in memory only)", 4, 0, show="*")
+        self.ctk.CTkButton(form, text="Use Bearer Token", command=self.check_authentication).grid(row=4, column=1, sticky="ew", padx=8, pady=8)
         self.sync_result = self.ctk.CTkTextbox(self.body, height=220)
         self.sync_result.grid(row=2, column=0, sticky="ew", pady=8)
         self._uploads_table(row=3)
@@ -489,48 +493,112 @@ class DesktopCompanionApp:
         except Exception as exc:
             messagebox.showerror(APP_NAME, friendly_error(exc))
 
+    def sync_status_text(self) -> str:
+        profile = self.sync.profile()
+        reachability = "Website reachable" if profile.last_health == "Healthy" else f"Website connection: {profile.last_health}"
+        return f"{profile.base_url}\n{reachability} · {profile.last_auth}"
+
+    def remember_website(self) -> WebsiteConnectionProfile | None:
+        try:
+            return self.sync.save_profile(self.sync_url.get())
+        except (RuntimeError, ValueError) as exc:
+            messagebox.showerror(APP_NAME, friendly_error(exc))
+            return None
+
     def test_connection(self) -> None:
-        self.sync.save_profile(self.sync_url.get(), self.sync_token.get())
-        self.sync_result.delete("1.0", "end")
-        self.sync_result.insert("1.0", "Testing connection...\n")
+        if not self.remember_website():
+            return
 
         def worker() -> None:
             try:
-                payload = self.sync.test_connection()
-                self.events.put(f"Website health OK: {payload}")
+                reachable = self.sync.test_connection().get("ok")
+                self.events.put("Website reachable." if reachable else "Website health needs attention.")
             except Exception as exc:
                 self.events.put(f"Website health failed: {friendly_error(exc)}")
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def remember_website(self) -> None:
-        profile = self.sync.save_profile(self.sync_url.get(), self.sync_token.get())
-        self.store.append_log(f"Remembered website {profile.base_url}")
-        self.sync_result.insert("end", f"Remembered website: {profile.base_url}\n")
+    def sign_in_admin(self) -> None:
+        if self.sign_in_active:
+            return
+        profile = self.remember_website()
+        if profile is None:
+            return
+        if not profile.base_url.startswith("https://"):
+            messagebox.showerror(APP_NAME, "Administrator sign-in requires the website's trusted HTTPS URL.")
+            return
+        password = simpledialog.askstring("Sign in as Admin", f"Administrator password for {profile.base_url}",
+                                          show="*", parent=self.root)
+        if password is None:
+            return
+        if not password:
+            messagebox.showerror(APP_NAME, "Enter the website administrator password.")
+            return
+        self.sign_in_active = True
+
+        def worker(secret: str) -> None:
+            try:
+                self.sync.sign_in_admin(secret, expected_url=profile.base_url)
+                self.events.put("Administrator authenticated. Preview a pack before executing any import.")
+            except Exception as exc:
+                self.events.put(f"Sign-in failed: {friendly_error(exc)}")
+            finally:
+                del secret
+                self.sign_in_active = False
+
+        threading.Thread(target=worker, args=(password,), daemon=True).start()
+        del password
+
+    def sign_out_admin(self) -> None:
+        def worker() -> None:
+            try:
+                self.sync.sign_out()
+                self.events.put("Signed out.")
+            except Exception:
+                self.events.put("Signed out locally. The website logout request failed.")
+
+        self.sync_token.delete(0, "end")
+        threading.Thread(target=worker, daemon=True).start()
 
     def check_authentication(self) -> None:
-        self.remember_website()
+        try:
+            token = self.sync_token.get().strip()
+            if not token:
+                messagebox.showerror(APP_NAME, "Enter a bearer token or use Sign in as Admin.")
+                return
+            self.sync.save_profile(self.sync_url.get(), token)
+            self.sync_token.delete(0, "end")
+            del token
+        except (RuntimeError, ValueError) as exc:
+            messagebox.showerror(APP_NAME, friendly_error(exc))
+            return
 
         def worker() -> None:
             try:
-                self.events.put(f"Authentication OK: {self.sync.auth_check()}")
+                result = self.sync.auth_check()
+                authenticated = result.get("authenticated") is True and result.get("role") == "admin"
+                self.events.put("Administrator authenticated." if authenticated else "Administrator access was not confirmed.")
             except Exception as exc:
                 self.events.put(f"Authentication failed: {friendly_error(exc)}")
 
         threading.Thread(target=worker, daemon=True).start()
 
     def refresh_sync_status(self) -> None:
-        self.remember_website()
+        if not self.remember_website():
+            return
 
         def worker() -> None:
             try:
-                self.events.put(f"Sync status: {self.sync.sync_status()}")
+                ok = self.sync.sync_status().get("ok")
+                self.events.put("Protected Sync status refreshed." if ok else "Synchronization failed. Check the website.")
             except Exception as exc:
-                self.events.put(f"Sync failed: {friendly_error(exc)}")
+                self.events.put(f"Synchronization failed: {friendly_error(exc)}")
 
         threading.Thread(target=worker, daemon=True).start()
 
     def select_pack_for_upload(self) -> None:
+        if not self.remember_website():
+            return
         path_text = filedialog.askopenfilename(title="Upload GodTranslator Pack", filetypes=[("ZIP packs", "*.zip")])
         if not path_text:
             return
@@ -603,9 +671,12 @@ class DesktopCompanionApp:
             self.ctk.CTkButton(row_frame, text="Open Novel", width=96, state="normal" if upload.status == "imported" else "disabled", command=lambda nid=upload.novel_id: self.sync.open_imported_novel(nid)).pack(side="left", padx=2)
 
     def preview_upload_action(self, upload_id: str) -> None:
-        self.preview_and_execute_upload(upload_id)
+        if self.remember_website():
+            self.preview_and_execute_upload(upload_id)
 
     def execute_upload_action(self, upload_id: str) -> None:
+        if not self.remember_website():
+            return
         upload = self.sync.require_upload(upload_id)
         if not messagebox.askyesno(APP_NAME, f"Import the previewed pack for {upload.novel_id} into {upload.website_url}? Existing content will be preserved."):
             return
@@ -643,6 +714,7 @@ class DesktopCompanionApp:
                 self.download_snapshot = snapshot
                 self.show_downloads()
         if self.current_view == "Sync":
+            self.sync_state_label.configure(text=self.sync_status_text())
             snapshot = tuple((upload.id, upload.status) for upload in self.store.uploads())
             if snapshot != self.upload_snapshot:
                 self.upload_snapshot = snapshot
