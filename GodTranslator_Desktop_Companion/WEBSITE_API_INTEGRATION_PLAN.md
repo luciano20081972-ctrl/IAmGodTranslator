@@ -47,6 +47,7 @@ Supported now:
 - Desktop pack preview and execution through Content Import.
 - Original, Reference, English, Mixed, and New Novel pack formats.
 - Version compatibility metadata through `desktop_api`, website `version`, Desktop version, and supported sync states.
+- Administrator password sign-in over HTTPS, using the website session cookie for the current Desktop session.
 - Manual bearer-token support for the current desktop session without writing tokens to local JSON.
 
 Still future work:
@@ -122,25 +123,30 @@ Expected response:
 
 ### Desktop Authentication
 
-Needed later:
+To link the Desktop Companion to the website:
 
-- OAuth/device flow or scoped token creation for desktop companion.
-- Token can be stored by Windows Credential Manager or another secure OS-backed store.
-- No plaintext Admin passwords in config files.
+1. Open **Sync** and enter the website's HTTPS URL. Use the hostname covered by the website's trusted certificate.
+2. Select **Sign in as Admin** and enter the existing website administrator password. The password field is masked. **Test Connection** checks reachability separately.
+3. Wait for **Administrator authenticated**, then use **Manual Sync** or select a queued pack and choose **Preview**.
+4. Review the preview and choose **Execute Import**. Confirm the separate prompt only when ready to apply the preview. Sign-in leaves queued uploads pending.
+5. Select **Sign out** to clear the Desktop session. If the session expires, select **Sign in as Admin** again. Changing the website address also clears the active credentials.
 
-Current v11 foundation:
+Desktop sends the password to `/api/admin/login` and verifies the administrator role at `/api/desktop/auth/check`. The website's existing policy controls session expiration. Desktop keeps the session cookie in memory, sends it only to the selected HTTPS origin, and rejects HTTP redirects. **Use Bearer Token** remains available for existing bearer users. Desktop restart clears both types of credentials.
 
-- Desktop API accepts existing Admin session cookies or Supabase bearer tokens.
-- Desktop Companion does not send passwords to desktop endpoints.
-- Manual bearer tokens are memory-only and are discarded on desktop restart.
-- Durable auth is intentionally deferred until a device authorization endpoint and OS-backed storage are implemented.
+### Windows update and rollback
+
+Close the Desktop Companion before changing revisions in the existing checkout. Keep `%LOCALAPPDATA%\GodTranslatorDesktop` and the downloads folder selected in Settings. Run `RUN_GODTRANSLATOR_DESKTOP.bat` from the companion folder. Run `SETUP_ONCE.bat` first if the existing `.venv` is missing.
+
+For acceptance, use an authorized isolated website with trusted HTTPS and a synthetic pack. Check reachability, sign in, check protected Sync status, and preview the pack. Decline the first confirmation and verify the imported novel is absent. Execute again with explicit confirmation and verify the synthetic chapters in the Reader. Sign out and confirm a protected action requires authentication.
+
+To roll back, close Desktop, return the checkout to the previously used revision, and run the same launcher. Retain the data directory, downloads and queued packs. Desktop sign-out and checkout rollback leave completed website imports in place. Use the website's normal import recovery process separately if an import must be reversed.
 
 ## First Foundation Decision
 
 The desktop companion implements:
 
 - Public `/api/health` connection test.
-- Manual token/session entry for authenticated endpoints, kept in memory only.
+- Password sign-in and optional bearer-token entry for authenticated endpoints, with credentials kept in memory.
 - Reference Recovery preview/apply client against existing website APIs.
 - Generic pack upload queue with Preview, Execute Import, Retry, and Open Imported Novel actions.
 - Sync summaries with pending uploads, failed uploads, queued uploads, last sync, Desktop version, Website version, Desktop API version, and compatibility status.

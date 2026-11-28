@@ -42,8 +42,10 @@ def normalize_website_base_url(value: str) -> str:
     if not parsed.scheme and parsed.path:
         raw_host = raw.split("/", 1)[0].rsplit("@", 1)[-1]
         candidate_host = raw_host.rsplit(":", 1)[0].strip("[]").lower().rstrip(".")
-        is_bare_local = candidate_host in {"localhost", "127.0.0.1", "::1"} or candidate_host.endswith(".local")
+        is_bare_local = candidate_host in {"localhost", "127.0.0.1", "::1"}
         parsed = urlsplit(f"{'http' if is_bare_local else 'https'}://{raw}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Website URL must not include credentials.")
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"}:
         raise ValueError("Website URL must use http or https.")
@@ -53,7 +55,7 @@ def normalize_website_base_url(value: str) -> str:
     is_local = host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".local")
     if scheme == "http" and not is_local:
         raise ValueError("Use HTTPS for non-local website URLs.")
-    netloc = host
+    netloc = f"[{host}]" if ":" in host else host
     if parsed.port:
         netloc = f"{netloc}:{parsed.port}"
     return urlunsplit((scheme, netloc, "", "", ""))
@@ -270,7 +272,7 @@ class UploadJob:
 class WebsiteConnectionProfile:
     name: str = "Production"
     base_url: str = field(default_factory=default_website_url)
-    auth_token: str = ""
+    auth_token: str = field(default="", repr=False)
     last_health: str = "Not tested"
     last_sync_at: str = ""
     website_version: str = ""

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import threading
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 import webbrowser
@@ -10,67 +11,138 @@ from . import APP_VERSION
 from .models import UploadJob, WebsiteConnectionProfile, new_id, normalize_website_base_url, utc_now
 from .storage import CompanionStore
 from .packs import validate_pack
-from .website_api import WebsiteClient
+from .website_api import WebsiteClient, WebsiteError
 
 
 class SyncManager:
     def __init__(self, store: CompanionStore) -> None:
         self.store = store
-        self._session_token = ""
         self._upload_lock = threading.Lock()
+        self._session_lock = threading.RLock()
+        self._client = WebsiteClient(store.connection_profiles()[0].base_url)
+        self._auth_status = "Sign in required"
 
     def profile(self) -> WebsiteConnectionProfile:
-        profile = self.store.connection_profiles()[0]
-        profile.auth_token = self._session_token
-        return profile
+        with self._session_lock:
+            if self._client.session_expired():
+                self._client.clear_session()
+                self._client = WebsiteClient(self._client.base_url)
+                self._auth_status = "Authentication expired. Sign in as Admin."
+            profile = self.store.connection_profiles()[0]
+            profile.auth_token = self._client.auth_token
+            profile.last_auth = self._auth_status
+            return profile
 
-    def save_profile(self, base_url: str, auth_token: str = "") -> WebsiteConnectionProfile:
-        current = self.profile()
-        self._session_token = auth_token.strip()
-        profile = WebsiteConnectionProfile(
-            name=current.name or "Production",
-            base_url=normalize_website_base_url(base_url or current.base_url),
-            auth_token=self._session_token,
-            last_health=current.last_health,
-            last_sync_at=current.last_sync_at,
-            website_version=current.website_version,
-            desktop_api_version=current.desktop_api_version,
-            last_auth=current.last_auth,
-            token_storage="memory_only",
-        )
-        self.store.save_connection_profiles([profile])
-        return profile
+    def save_profile(self, base_url: str, auth_token: str | None = None) -> WebsiteConnectionProfile:
+        with self._session_lock:
+            current = self.profile()
+            url = normalize_website_base_url(base_url or current.base_url)
+            changed = url != current.base_url
+            if changed or auth_token is not None:
+                self._client.clear_session()
+                self._client = WebsiteClient(url, (auth_token or "").strip())
+                self._auth_status = "Sign in required" if auth_token is None else "Bearer token entered. Check authentication."
+            updated = WebsiteConnectionProfile(name=current.name, base_url=url) if changed else current
+            self._save_public_profile(updated)
+            return self.profile()
+
+    def _save_public_profile(self, profile: WebsiteConnectionProfile) -> None:
+        self.store.save_connection_profiles([replace(profile, auth_token="", last_auth="Sign in required")])
 
     def client(self) -> WebsiteClient:
-        profile = self.profile()
-        return WebsiteClient(profile.base_url, profile.auth_token)
+        with self._session_lock:
+            self.profile()
+            return self._client
+
+    def sign_in_admin(self, password: str, *, expected_url: str) -> None:
+        with self._session_lock:
+            original = self._client
+            if original.base_url != expected_url:
+                raise WebsiteError("Website changed. Sign in again for the new destination.")
+            original.clear_session()
+            original = WebsiteClient(expected_url)
+            self._client = original
+            candidate = WebsiteClient(expected_url)
+            self._auth_status = "Signing in..."
+        try:
+            result = candidate.login_admin(password)
+        except Exception:
+            with self._session_lock:
+                if self._client is original:
+                    original.clear_session()
+                    self._auth_status = "Sign-in failed. Try Sign in as Admin again."
+            raise
+        finally:
+            del password
+        with self._session_lock:
+            if self._client is not original:
+                candidate.clear_session()
+                raise WebsiteError("Website or session changed. Sign in again.")
+            original.clear_session()
+            self._client = candidate
+            self._auth_status = "Administrator authenticated"
+            self._record_api_state(candidate, result)
+
+    def sign_out(self) -> None:
+        with self._session_lock:
+            old = self._client
+            self._client = WebsiteClient(old.base_url)
+            self._auth_status = "Signed out"
+        # The website expires its cookie for this client. Local state was
+        # already cleared so a network failure cannot retain the session.
+        old.logout_admin()
+
+    def _record_api_state(self, client: WebsiteClient, payload: dict[str, Any], **changes) -> None:
+        with self._session_lock:
+            if client is not self._client:
+                return
+            profile = self.profile()
+            profile.website_version = str(payload.get("version") or profile.website_version)
+            profile.desktop_api_version = str(payload.get("desktop_api") or profile.desktop_api_version)
+            self._save_public_profile(replace(profile, **changes))
+
+    def _protected(self, client: WebsiteClient, operation, *args, **kwargs) -> dict[str, Any]:
+        try:
+            return operation(*args, **kwargs)
+        except WebsiteError as error:
+            with self._session_lock:
+                if client is self._client and error.status in {401, 403}:
+                    was_authenticated = self._auth_status.startswith("Administrator authenticated")
+                    client.clear_session()
+                    self._client = WebsiteClient(client.base_url)
+                    if error.status == 403:
+                        self._auth_status = "Access denied. Verify administrator permissions."
+                    elif not self._auth_status.startswith("Authentication expired"):
+                        self._auth_status = ("Authentication expired. Sign in as Admin." if was_authenticated
+                                             else "Sign in required. Select Sign in as Admin.")
+            raise
 
     def test_connection(self) -> dict[str, Any]:
-        profile = self.profile()
-        payload = WebsiteClient(profile.base_url, profile.auth_token).desktop_health()
-        profile.last_health = "Healthy" if payload.get("ok") else "Needs attention"
-        profile.website_version = str(payload.get("version") or "")
-        profile.desktop_api_version = str(payload.get("desktop_api") or "")
-        self.store.save_connection_profiles([profile])
+        client = self.client()
+        try:
+            payload = WebsiteClient(client.base_url).desktop_health()
+        except WebsiteError:
+            self._record_api_state(client, {}, last_health="Unreachable")
+            raise
+        self._record_api_state(client, payload, last_health="Healthy" if payload.get("ok") else "Needs attention")
         return payload
 
     def auth_check(self) -> dict[str, Any]:
-        payload = self.client().desktop_auth_check()
-        profile = self.profile()
-        profile.last_auth = "Authenticated" if payload.get("authenticated") else "Rejected"
-        profile.website_version = str(payload.get("version") or profile.website_version or "")
-        profile.desktop_api_version = str(payload.get("desktop_api") or profile.desktop_api_version or "")
-        self.store.save_connection_profiles([profile])
+        client = self.client()
+        payload = self._protected(client, client.desktop_auth_check)
+        with self._session_lock:
+            if self._client is not client:
+                raise WebsiteError("Website or session changed. Check authentication again.")
+            self._auth_status = ("Administrator authenticated" if payload.get("authenticated") is True and payload.get("role") == "admin"
+                                 else "Sign in required")
+            self._record_api_state(client, payload)
         return payload
 
     def sync_status(self, novel_id: str = "") -> dict[str, Any]:
-        payload = self.client().sync_status(novel_id=novel_id)
-        profile = self.profile()
-        profile.last_sync_at = utc_now()
-        profile.last_health = "Healthy" if payload.get("ok") else "Needs attention"
-        profile.website_version = str(payload.get("version") or profile.website_version or "")
-        profile.desktop_api_version = str(payload.get("desktop_api") or profile.desktop_api_version or "")
-        self.store.save_connection_profiles([profile])
+        client = self.client()
+        payload = self._protected(client, client.sync_status, novel_id=novel_id)
+        if payload.get("ok"):
+            self._record_api_state(client, payload, last_sync_at=utc_now())
         return payload
 
     def queue_upload(self, pack_path: Path, novel_id: str, content_type: str = "original") -> UploadJob:
@@ -110,7 +182,7 @@ class SyncManager:
             pack = Path(upload.pack_path)
             validate_pack(pack)
             digest = pack_digest(pack)
-            payload = client.preview_content_pack(
+            payload = self._protected(client, client.preview_content_pack,
                 Path(upload.pack_path),
                 novel_id=upload.novel_id,
                 content_type=upload.content_type,
@@ -154,7 +226,7 @@ class SyncManager:
             self.store.upsert_upload(upload)
 
         try:
-            payload = client.execute_content_pack(
+            payload = self._protected(client, client.execute_content_pack,
                 Path(upload.pack_path),
                 novel_id=upload.novel_id,
                 content_type=upload.content_type,
@@ -202,7 +274,7 @@ class SyncManager:
             "desktop_api_version": profile.desktop_api_version or "Unknown",
             "version_compatible": version_compatible(APP_VERSION, profile.desktop_api_version),
             "last_auth": profile.last_auth,
-            "auth_design": "Manual bearer token is kept in memory only; desktop device authorization is documented as the production token flow.",
+            "auth_design": "Sign in using the website administrator password. Sessions and optional bearer tokens are kept in memory only.",
             "token_storage": profile.token_storage,
             "last_sync": profile.last_sync_at or "Never",
             "pending_uploads": len([item for item in uploads if item.status in pending_statuses]),
