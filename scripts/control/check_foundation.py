@@ -37,10 +37,12 @@ def validate(doc: dict) -> list[tuple[str, int, int]]:
     require(isinstance(doc.get("project"), str) and bool(doc["project"]), "missing project")
     require(bool(SHA.fullmatch(str(doc.get("observed_main_sha", "")))), "invalid observed main SHA")
     require(doc.get("snapshot_kind") == "baseline-scoped (not live)", "snapshot is not qualified")
-    require(isinstance(doc.get("authoritative_sources"), list) and len(doc["authoritative_sources"]) > 0,
+    sources = doc.get("authoritative_sources")
+    require(isinstance(sources, list) and bool(sources),
             "missing source-of-truth references")
     require(isinstance(doc.get("known_open_items"), list), "missing limitations")
-    require(isinstance(doc.get("milestones"), list) and bool(doc["milestones"]), "missing milestones")
+    require(isinstance(doc.get("milestones"), list) and bool(doc["milestones"]),
+            "missing milestones")
     progress: list[tuple[str, int, int]] = []
     milestone_ids: set[str] = set()
     for milestone in doc["milestones"]:
