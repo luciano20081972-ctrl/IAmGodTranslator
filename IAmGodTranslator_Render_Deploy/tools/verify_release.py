@@ -271,7 +271,8 @@ def check_records(args: argparse.Namespace, snapshot: Path, runtime: Path, outpu
         work = runtime / check.id
         env = fixture_environment(work, args.python, args.node)
         if check.id == "postgres-auth":
-            env.update(DATABASE_URL="postgresql://postgres@127.0.0.1:5432/godtranslator_rc2", APP_ENV="ci")
+            env["DATABASE_URL"] = "postgresql://postgres@127.0.0.1:5432/godtranslator_rc2"
+            env["APP_ENV"] = "ci"
         command = [args.python if check.tool == "python" else args.node, *check.args]
         cwd = snapshot / check.cwd
         record.update(command=command, cwd=str(cwd), environment=env)
