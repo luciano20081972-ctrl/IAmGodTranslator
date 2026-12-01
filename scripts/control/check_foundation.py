@@ -79,9 +79,9 @@ def self_test(valid: dict) -> None:
         ("wrong authority", lambda d: d.update(governing_protocol="Control Protocol v2")),
         ("wrong baseline", lambda d: d.update(observed_main_sha="unknown")),
         ("forged verified gate", lambda d: d["milestones"][0]["acceptance_gates"][0].update(
-            state="VERIFIED")),
+            state="VERIFIED", verified_head_sha="", evidence_ref="")),
         ("forged owner acceptance", lambda d: d["milestones"][0]["acceptance_gates"][0].update(
-            state="USER ACCEPTED")),
+            state="USER ACCEPTED", verified_head_sha="", evidence_ref="", owner_acceptance_ref="")),
         ("missing gate", lambda d: d["milestones"][0].update(acceptance_gates=[])),
     ]
     for label, mutate in cases:
