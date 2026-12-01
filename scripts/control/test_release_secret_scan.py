@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from textwrap import dedent
+from urllib.parse import urlunsplit
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -42,7 +43,9 @@ class ReleaseSecretScanTests(unittest.TestCase):
 
     def test_synthetic_credentials_fail_even_in_the_same_document(self):
         key = "synthetic_fixture_1234567890"
-        postgres = "postgresql://fixture-user:synthetic-password@db.example.invalid:5432/fixture"
+        postgres = urlunsplit(
+            ("postgresql", "fixture-user:synthetic-password@db.example.invalid:5432", "/fixture", "", "")
+        )
         equals = "="
         fixtures = {
             "OpenAI key pattern": "sk-" + key,
