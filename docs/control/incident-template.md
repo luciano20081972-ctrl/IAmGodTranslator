@@ -1,0 +1,17 @@
+# Control learning record — template
+
+INCIDENT ID / DATE:
+IMPACT AND SCOPE:
+HOW DETECTED:
+ORIGINAL ASSUMPTION OR AI CLAIM:
+ACTUAL EVIDENCE (logs, SHA, reproduction):
+ROOT CAUSE (or UNKNOWN):
+WHY EXISTING GATES DID NOT PREVENT IT:
+CORRECTIVE ACTION:
+PERMANENT REGRESSION TEST OR ENFORCED CONTROL:
+NEGATIVE TEST:
+OWNER OF REMEDIATION:
+ROLLBACK / RECOVERY:
+CLOSE ONLY AFTER (observable gate):
+
+Prefer a reproducible fix or system-level gate over adding more untested prompt rules.
