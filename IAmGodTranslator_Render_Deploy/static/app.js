@@ -15,6 +15,15 @@ const PUBLIC_CACHE_TTL_MS = 10 * 60 * 1000;
 const PUBLIC_CACHE_PREFIX = "gt-public-cache:";
 const APP_BRAND = loadBrandConfig();
 const APP_VERSION = "11.6.2";
+const THEME_OPTIONS = [
+  ["oled", "OLED Black"], ["obsidian", "Obsidian"], ["midnight", "Midnight"],
+  ["forest", "Forest"], ["burgundy", "Burgundy"], ["paper", "Paper"],
+];
+const READER_TONES = [...THEME_OPTIONS, ["sepia", "Sepia"]];
+const ACCENT_OPTIONS = ["red", "teal", "blue", "purple", "amber", "green"];
+const THEME_ALIASES = {light: "paper", "warm-dark": "burgundy", dark: "obsidian", "green-night": "forest"};
+const READER_PREFS = ["readerTone", "readerFont", "readerFontSize", "readerLineHeight", "readingWidth",
+  "paragraphSpacing", "textAlign", "accessibilityComfort"];
 const STARTUP_STARTED_AT = performance.now();
 let activeRouteKey = window.location.hash || "#/home";
 let connectionInterrupted = false;
@@ -27,8 +36,8 @@ let readerOpenRequest = 0;
 let lastReaderScrollY = 0;
 let activityIndicatorRequest = 0;
 let homeRenderRequest = 0;
-let commandPaletteOpenFromHistory = false;
-let commandPaletteClosingFromPop = false;
+let chapterListRequest = 0;
+let profileMenuOpener = null;
 let commandTouchStartY = 0;
 let paragraphTouchTimer = null;
 let accountRefreshPromise = null;
@@ -47,6 +56,7 @@ const state = {
   novels: [],
   currentNovelId: localStorage.getItem("gt-current-novel") || "",
   chapters: [],
+  chapterListNovelId: "",
   chapterTotal: 0,
   chapterView: "all",
   chapterSearch: "",
@@ -391,6 +401,7 @@ function route() {
 
 function updateNav(active) {
   document.body.dataset.route = active || "home";
+  applyActivePalette();
   if (!nav) return;
   renderNav();
   nav.querySelectorAll("a").forEach((link) => {
@@ -474,7 +485,7 @@ function renderProfileMenu() {
     ${accountExit}
     ${adminExit}`;
   profileMenuItems.querySelectorAll("a").forEach((link) => link.addEventListener("click", () => { if (profileMenu) profileMenu.open = false; }));
-  profileMenuItems.querySelector("#profileMenuClose")?.addEventListener("click", () => { if (profileMenu) profileMenu.open = false; accountBtn?.focus(); });
+  profileMenuItems.querySelector("#profileMenuClose")?.addEventListener("click", dismissProfileMenu);
   profileMenuItems.querySelector("#profileSignOut")?.addEventListener("click", () => { if (profileMenu) profileMenu.open = false; signOut(); });
   profileMenuItems.querySelector("#profileExitAdmin")?.addEventListener("click", () => { if (profileMenu) profileMenu.open = false; exitAdminMode(); });
 }
@@ -493,15 +504,17 @@ function renderMobileBottomNav(active = activeRouteName()) {
   ];
   mobileBottomNav.innerHTML = items
     .map(([key, label, href]) => key === "menu"
-      ? `<button type="button" data-mobile-menu aria-label="Open menu" title="Menu">${escapeHtml(label)}</button>`
+      ? `<button type="button" data-mobile-menu aria-label="Open menu" aria-controls="profileMenuItems" aria-expanded="${Boolean(profileMenu?.open)}">${escapeHtml(label)}</button>`
       : `<a href="${escapeAttr(href)}" title="${escapeAttr(label.replace(/\s+\d+$/, ""))}" aria-label="${escapeAttr(label)}" ${active === key || (active === "reader" && key === "continue") ? `aria-current="page"` : ""} class="${active === key || (active === "reader" && key === "continue") ? "active" : ""}">${escapeHtml(label)}</a>`)
     .join("");
-  mobileBottomNav.querySelector("[data-mobile-menu]")?.addEventListener("click", () => {
-    if (profileMenu) {
-      profileMenu.open = true;
-      profileMenu.querySelector("a, button")?.focus();
-    }
-  });
+}
+
+function dismissProfileMenu() {
+  if (!profileMenu?.open) return;
+  profileMenu.open = false;
+  const opener = profileMenuOpener?.isConnected ? profileMenuOpener
+    : mobileBottomNav?.querySelector('[data-mobile-menu]') || accountBtn;
+  (opener?.getClientRects().length ? opener : accountBtn)?.focus({preventScroll: true});
 }
 
 function pushNotification(type, title, message, href = "") {
@@ -647,7 +660,7 @@ async function refreshAccountNow() {
     state.account = payload.authenticated ? payload.user : null;
     state.personal = null;
     if (payload.preferences && Object.keys(payload.preferences).length) {
-      state.preferences = {...state.preferences, ...payload.preferences};
+      state.preferences = normalizePalettePreferences({...state.preferences, ...payload.preferences});
       localStorage.setItem("gt-preferences", JSON.stringify(state.preferences));
       applyPreferences();
     }
@@ -937,18 +950,15 @@ function continueReadingHref(item = normalizedContinueReading(state.personal?.co
 }
 
 async function openContinueReading() {
-  if (document.body.dataset.route === "reader" && state.lastReaderHref) {
-    history.replaceState(null, "", state.lastReaderHref);
-    return;
-  }
+  const routeKey = window.location.hash;
   const href = continueReadingHref();
-  if (window.location.hash.startsWith("#/reader/")) return;
   if (href !== "#/continue") {
     window.location.hash = href;
     return;
   }
   updateNav("continue");
   if (!state.novels.length) await loadNovels().catch(() => {});
+  if (window.location.hash !== routeKey) return;
   const novels = state.novels.filter((novel) => !novel.is_archived);
   const recent = dedupeRecentReading(state.recent.chapters || []).slice(0, 5);
   app.innerHTML = `
@@ -1028,38 +1038,38 @@ function readerSourceOptions() {
 }
 
 async function openLibrary() {
-  setLoading("Opening library...");
+  const routeKey = window.location.hash;
+  app.innerHTML = `<section class="library-page">
+    <header class="library-title"><h1>Library</h1></header>
+    <p class="library-loading" role="status">Loading novels…</p>
+  </section>`;
   try {
     const novels = await loadNovels();
+    if (window.location.hash !== routeKey) return;
     if (!state.admin && state.libraryView.filter === "archived") {
       state.libraryView = {...state.libraryView, filter: "active"};
       writeStored("gt-library-view", state.libraryView);
     }
-    const active = novels.filter((novel) => !novel.is_archived);
     const showOperationalCatalog = canTranslate() || state.admin;
     app.innerHTML = `
-      ${pageHeader("Library", "Browse novels, find your place, and open the next chapter.", showOperationalCatalog ? libraryStats(novels) : [])}
-      <section class="library-intro">
-        <div>
-          <p class="eyebrow">Library</p>
-          <h2>${novels.length === 1 ? "One title, ready to read." : "Choose a story and continue reading."}</h2>
-          <p class="muted">Search by title or author, then open a chapter without leaving the reading flow.</p>
-        </div>
-        ${showOperationalCatalog ? `<div class="library-mini-stats">
-          ${metric("Active", active.length)}
-          ${metric("Archived", novels.length - active.length)}
-        </div>` : `<button data-home-search type="button">Search Library</button>`}
-      </section>
+      <section class="library-page" aria-labelledby="libraryTitle">
+      <header class="library-title"><h1 id="libraryTitle">Library</h1>
+        ${showOperationalCatalog ? `<details class="catalog-details"><summary>Library statistics</summary><div class="stats">${libraryStats(novels).map(([label, value]) => metric(label, value)).join("")}</div></details>` : ""}
+      </header>
+      ${renderLibraryResume()}
       ${state.account ? renderCollectionShelf() : ""}
-      <section class="toolbar">
-        <div class="search-input-group"><label class="sr-only" for="librarySearch">Search novels</label><input class="search" id="librarySearch" type="search" value="${escapeAttr(state.libraryView.search)}" placeholder="Search novels"><button id="clearLibrarySearch" type="button" aria-label="Clear library search" ${state.libraryView.search ? "" : "hidden"}>Clear</button></div>
-        <select id="libraryFilter"><option value="active" ${state.libraryView.filter === "active" ? "selected" : ""}>Available</option><option value="all" ${state.libraryView.filter === "all" ? "selected" : ""}>All</option><option value="favorites" ${state.libraryView.filter === "favorites" ? "selected" : ""}>Favorites</option><option value="pinned" ${state.libraryView.filter === "pinned" ? "selected" : ""}>Pinned</option><option value="completed" ${state.libraryView.filter === "completed" ? "selected" : ""}>Completed</option><option value="in-progress" ${state.libraryView.filter === "in-progress" ? "selected" : ""}>In Progress</option><option value="want-to-read" ${state.libraryView.filter === "want-to-read" ? "selected" : ""}>Want to Read</option><option value="paused" ${state.libraryView.filter === "paused" ? "selected" : ""}>Paused</option>${state.account ? `<option value="collection" ${state.libraryView.filter === "collection" ? "selected" : ""}>Collection</option>` : ""}${state.admin ? `<option value="archived" ${state.libraryView.filter === "archived" ? "selected" : ""}>Archived</option>` : ""}</select>
-        <select id="librarySort"><option value="updated" ${state.libraryView.sort === "updated" ? "selected" : ""}>Recently updated</option><option value="title" ${state.libraryView.sort === "title" ? "selected" : ""}>Title</option><option value="progress" ${state.libraryView.sort === "progress" ? "selected" : ""}>Reading progress</option></select>
-        <select id="libraryViewMode"><option value="grid" ${libraryViewMode() === "grid" ? "selected" : ""}>Grid</option><option value="compact" ${libraryViewMode() === "compact" ? "selected" : ""}>Compact</option><option value="list" ${libraryViewMode() === "list" ? "selected" : ""}>List</option><option value="covers" ${libraryViewMode() === "covers" ? "selected" : ""}>Covers</option></select>
-        <button id="resetLibraryFilters" type="button">Reset Filters</button>
-        <span id="librarySearchStatus" class="search-status" role="status" aria-live="polite"></span>
+      <section class="library-catalog" aria-labelledby="libraryCatalogTitle">
+        <header class="library-catalog-heading"><h2 id="libraryCatalogTitle">Browse titles</h2><span id="librarySearchStatus" class="search-status" role="status"></span></header>
+        <div class="toolbar library-tools">
+          <div class="library-search-field"><label for="librarySearch">Search novels</label><div class="search-input-group"><input class="search" id="librarySearch" type="search" value="${escapeAttr(state.libraryView.search)}" placeholder="Title or author"><button id="clearLibrarySearch" type="button" aria-label="Clear library search" ${state.libraryView.search ? "" : "hidden"}>Clear</button></div></div>
+          <label>Filter<select id="libraryFilter"><option value="active" ${state.libraryView.filter === "active" ? "selected" : ""}>Available</option><option value="all" ${state.libraryView.filter === "all" ? "selected" : ""}>All</option><option value="favorites" ${state.libraryView.filter === "favorites" ? "selected" : ""}>Favorites</option><option value="pinned" ${state.libraryView.filter === "pinned" ? "selected" : ""}>Pinned</option><option value="completed" ${state.libraryView.filter === "completed" ? "selected" : ""}>Completed</option><option value="in-progress" ${state.libraryView.filter === "in-progress" ? "selected" : ""}>In Progress</option><option value="want-to-read" ${state.libraryView.filter === "want-to-read" ? "selected" : ""}>Want to Read</option><option value="paused" ${state.libraryView.filter === "paused" ? "selected" : ""}>Paused</option>${state.account ? `<option value="collection" ${state.libraryView.filter === "collection" ? "selected" : ""}>Collection</option>` : ""}${state.admin ? `<option value="archived" ${state.libraryView.filter === "archived" ? "selected" : ""}>Archived</option>` : ""}</select></label>
+          <label>Sort<select id="librarySort"><option value="updated" ${state.libraryView.sort === "updated" ? "selected" : ""}>Recently updated</option><option value="title" ${state.libraryView.sort === "title" ? "selected" : ""}>Title</option><option value="progress" ${state.libraryView.sort === "progress" ? "selected" : ""}>Reading progress</option></select></label>
+          <label>View<select id="libraryViewMode"><option value="grid" ${libraryViewMode() === "grid" ? "selected" : ""}>Grid</option><option value="compact" ${libraryViewMode() === "compact" ? "selected" : ""}>Compact</option><option value="list" ${libraryViewMode() === "list" ? "selected" : ""}>List</option><option value="covers" ${libraryViewMode() === "covers" ? "selected" : ""}>Covers</option></select></label>
+          <button id="resetLibraryFilters" type="button">Reset Filters</button>
+        </div>
+        <div class="novel-grid ${libraryViewClass()}" id="novelGrid"></div>
       </section>
-      <section class="novel-grid ${libraryViewClass()}" id="novelGrid"></section>
+      </section>
     `;
     const debouncedLibraryRender = debounce(renderLibraryCards, 120);
     document.querySelector("#librarySearch").addEventListener("input", debouncedLibraryRender);
@@ -1075,18 +1085,39 @@ async function openLibrary() {
       renderLibraryCards();
       document.querySelector("#librarySearch").focus();
     });
-    document.querySelector("#resetLibraryFilters").addEventListener("click", () => {
-      state.libraryView = {search: "", filter: "active", sort: "updated", view: "grid", collection: ""};
-      writeStored("gt-library-view", state.libraryView);
-      openLibrary();
-    });
+    document.querySelector("#resetLibraryFilters").addEventListener("click", resetLibraryFilters);
     bindCollectionControls();
-    document.querySelectorAll("[data-home-search]").forEach((button) => button.addEventListener("click", openCommandPalette));
     renderLibraryCards();
     restoreScrollPosition();
   } catch (error) {
-    setError(error.message);
+    if (window.location.hash !== routeKey) return;
+    setError(error.message, '<button id="retryLibrary" type="button">Retry Library</button><a class="button" href="#/home">Back Home</a>');
+    document.getElementById("retryLibrary").addEventListener("click", openLibrary);
   }
+}
+
+async function resetLibraryFilters() {
+  state.libraryView = {search: "", filter: "active", sort: "updated", view: "grid", collection: ""};
+  writeStored("gt-library-view", state.libraryView);
+  await openLibrary();
+  document.querySelector("#librarySearch")?.focus();
+}
+
+function renderLibraryResume() {
+  const reading = normalizedContinueReading(state.personal?.continue_reading || latestLocalReading());
+  const novel = reading && state.novels.find((item) => item.id === reading.novel_id && !item.is_archived);
+  if (!novel) return "";
+  const title = displayNovelTitle(novel);
+  const percent = Math.round(clamp(Number(reading.scroll_percent) || 0, 0, 100));
+  return `<section class="library-resume" aria-labelledby="libraryResumeTitle">
+    <div class="library-resume-cover" aria-hidden="true">${renderCoverArt(novel, title)}</div>
+    <div class="library-resume-content">
+      <p class="eyebrow">Continue reading</p>
+      <h2 id="libraryResumeTitle">${escapeHtml(title)}</h2>
+      <p class="library-resume-position">Chapter ${reading.chapter_number}${percent ? ` <span>· ${percent}% read</span>` : ""}</p>
+      <a class="button primary" href="${escapeAttr(continueReadingHref(reading))}">Resume chapter <span aria-hidden="true">→</span></a>
+    </div>
+  </section>`;
 }
 
 function renderLibraryCards() {
@@ -1111,9 +1142,15 @@ function renderLibraryCards() {
   if (clearButton) clearButton.hidden = !rawQuery;
   if (searchStatus) {
     const engine = searched.engine === "minisearch" ? "MiniSearch" : "basic search";
-    searchStatus.textContent = rawQuery ? `${novels.length} of ${filteredNovels.length} novels matched by ${engine}.` : `${filteredNovels.length} novels ready.`;
+    searchStatus.textContent = rawQuery ? `${novels.length} of ${filteredNovels.length} novels matched by ${engine}.` : `${novels.length} ${novels.length === 1 ? "title" : "titles"}`;
   }
-  grid.innerHTML = novels.map(renderNovelCard).join("") || `<div class="empty-state">No novels match this search or filter.</div>`;
+  const catalogEmpty = !state.novels.length;
+  grid.innerHTML = novels.map(renderNovelCard).join("") || `<div class="empty-state library-empty">
+    <h3>${catalogEmpty ? "Your library is empty" : "No novels match this search or filter."}</h3>
+    <p>${catalogEmpty ? "Novels appear here when they are added to the library." : "Try another title, author or filter."}</p>
+    ${catalogEmpty ? "" : `<button type="button" data-reset-library>Reset filters</button>`}
+  </div>`;
+  grid.querySelector("[data-reset-library]")?.addEventListener("click", resetLibraryFilters);
   grid.querySelectorAll("[data-favorite]").forEach((button) => button.addEventListener("click", toggleFavorite));
   grid.querySelectorAll("[data-pin]").forEach((button) => button.addEventListener("click", togglePinnedNovel));
   bindCopyLinks(grid);
@@ -1288,29 +1325,34 @@ function renderNovelCard(novel) {
   const operationalMetrics = canTranslate() || state.admin;
   return `
     <article class="novel-card">
-      <a class="cover book-cover" href="#/novel/${encodeURIComponent(novel.id)}">${renderCoverArt(novel, title)}</a>
+      <a class="cover book-cover" href="#/novel/${encodeURIComponent(novel.id)}" aria-label="Details for ${escapeAttr(title)}">${renderCoverArt(novel, title)}</a>
       <div class="novel-card-body">
-        <div class="status-row reader-status-row"><span class="badge">${titleCase(status)}</span>${pinned ? `<span class="badge ok">Pinned</span>` : ""}${state.account ? `<button class="ghost-btn" data-favorite="${escapeAttr(novel.id)}">${favorite ? "Favorited" : "Favorite"}</button>` : ""}<button class="ghost-btn" data-pin="${escapeAttr(novel.id)}">${pinned ? "Unpin" : "Pin"}</button></div>
-        <h2>${escapeHtml(title)}</h2>
-        ${novel.author ? `<p class="muted">${escapeHtml(novel.author)}</p>` : ""}
-        ${novel.summary ? `<p class="card-summary">${escapeHtml(novel.summary)}</p>` : ""}
-        ${metaLine.length ? `<p class="muted">${metaLine.map(escapeHtml).join(" · ")}</p>` : ""}
-        ${tags.length ? `<p class="tag-row">${tags.map((tag) => `<span>${escapeHtml(tag)}</span>`).join("")}</p>` : ""}
+        <div class="novel-card-title"><h2>${escapeHtml(title)}</h2>
+        ${novel.author ? `<p class="novel-card-author">${escapeHtml(novel.author)}</p>` : ""}</div>
         <p class="library-reading-line">${escapeHtml(readerProgress)}</p>
-        ${operationalMetrics ? `<div class="mini-progress"><span style="width:${progress(novel)}%"></span></div>
-        <div class="metric-grid">
-          ${metric("Chapters", novel.chapter_count)}
-          ${metric("Original", novel.original_count)}
-          ${canViewReference() ? metric("Reference", novel.reference_count) : ""}
-          ${metric("English", novel.english_count ?? novel.ai_count)}
-          ${metric("Missing English", missingEnglish)}
-        </div>` : ""}
+        ${novel.summary || metaLine.length || tags.length || operationalMetrics ? `<details class="catalog-details"><summary>Book information</summary>
+          ${novel.summary ? `<p class="card-summary">${escapeHtml(novel.summary)}</p>` : ""}
+          ${metaLine.length ? `<p class="muted">${metaLine.map(escapeHtml).join(" · ")}</p>` : ""}
+          ${tags.length ? `<p class="tag-row">${tags.map((tag) => `<span>${escapeHtml(tag)}</span>`).join("")}</p>` : ""}
+          ${operationalMetrics ? `<div class="metric-grid">
+            ${metric("Chapters", novel.chapter_count)}
+            ${metric("Original", novel.original_count)}
+            ${canViewReference() ? metric("Reference", novel.reference_count) : ""}
+            ${metric("English", novel.english_count ?? novel.ai_count)}
+            ${metric("Missing English", missingEnglish)}
+          </div>` : ""}
+        </details>` : ""}
         ${chapterCount === 0 ? `<p class="muted">No chapters imported yet. ${escapeHtml(novel.missing_unknown_label || "Import chapter files or a reader pack to create the first chapter rows.")}</p>` : ""}
         <div class="actions">
           <a class="button primary" href="${escapeAttr(primaryReadingHref(novel))}">${readLabel}</a>
-          <a class="button" href="#/novel/${encodeURIComponent(novel.id)}">Details</a>
+          ${readLabel !== "Details" ? `<a class="button" href="#/novel/${encodeURIComponent(novel.id)}">Details</a>` : ""}
           ${canTranslate() ? `<a class="button" href="#/translate/${encodeURIComponent(novel.id)}">Translate</a>` : ""}
           ${canTranslate() || state.admin ? `<details class="more-menu"><summary>More</summary><button type="button" data-copy-link="#/novel/${encodeURIComponent(novel.id)}">Copy Link</button>${state.admin ? `<a class="button" href="#/novels">Admin Edit</a>` : ""}</details>` : ""}
+        </div>
+        <div class="status-row reader-status-row">
+          ${state.preferences.readingStatuses?.[novel.id] || latestChapterForNovel(novel.id) ? `<span class="badge">${titleCase(status)}</span>` : ""}
+          ${state.account ? `<button class="ghost-btn" data-favorite="${escapeAttr(novel.id)}" aria-pressed="${favorite}">${favorite ? "Favorited" : "Favorite"}</button>` : ""}
+          <button class="ghost-btn" data-pin="${escapeAttr(novel.id)}" aria-pressed="${pinned}">${pinned ? "Unpin" : "Pin"}</button>
         </div>
       </div>
     </article>`;
@@ -1352,6 +1394,7 @@ function libraryStats(novels) {
 }
 
 async function openNovelDetail(novelId) {
+  const routeKey = window.location.hash;
   setLoading("Opening novel...");
   try {
     state.currentNovelId = novelId;
@@ -1379,6 +1422,7 @@ async function openNovelDetail(novelId) {
     const pct = progress(novel);
     const noChapterInventory = Number(novel.chapter_count || 0) === 0;
     const personal = await loadPersonalHome(true);
+    if (window.location.hash !== routeKey) return;
     const current = personal?.continue_reading?.novel_id === novelId ? personal.continue_reading : null;
     const stats = noChapterInventory ? [
       metric("Chapters", novel.chapter_count),
@@ -1430,7 +1474,7 @@ async function openNovelDetail(novelId) {
     bindNovelDashboardControls(novel.id);
     restoreScrollPosition();
   } catch (error) {
-    setError(error.message);
+    if (window.location.hash === routeKey) setError(error.message);
   }
 }
 
@@ -1564,37 +1608,41 @@ async function archiveNovel(event) {
 }
 
 async function openChapters(novelId) {
+  const routeKey = window.location.hash;
+  const request = ++chapterListRequest;
   restoreChapterState(novelId);
   if (!state.admin && state.chapterView === "missing-reference") state.chapterView = "all";
   state.currentNovelId = novelId;
   localStorage.setItem("gt-current-novel", novelId);
   setLoading("Loading chapters...");
+  const params = new URLSearchParams({
+    limit: String(state.pageSize), offset: String(state.chapterOffset), view: state.chapterView,
+  });
+  if (state.chapterSearch.trim()) params.set("search", state.chapterSearch.trim());
   try {
-    const payload = await loadChapters(novelId);
+    const payload = await loadChapters(novelId, params);
+    if (window.location.hash !== routeKey || request !== chapterListRequest) return;
+    state.chapters = payload.chapters;
+    state.chapterListNovelId = novelId;
+    state.chapterTotal = payload.total;
+    state.chapterOffset = payload.offset;
     renderChapters(payload);
   } catch (error) {
-    setError(error.message);
+    if (window.location.hash === routeKey && request === chapterListRequest) setError(error.message);
   }
 }
 
-async function loadChapters(novelId) {
-  const params = new URLSearchParams({
-    limit: String(state.pageSize),
-    offset: String(state.chapterOffset),
-    view: state.chapterView,
-  });
-  if (state.chapterSearch.trim()) params.set("search", state.chapterSearch.trim());
-  const path = `/api/novels/${encodeURIComponent(novelId)}/library?${params.toString()}`;
-  const payload = await cachedPublicApi(path);
+async function loadChapters(novelId, params) {
+  const offset = Number(params.get("offset"));
+  const payload = await cachedPublicApi(`/api/novels/${encodeURIComponent(novelId)}/library?${params}`);
   const total = Number(payload.total || 0);
   const maxOffset = total ? Math.floor((total - 1) / state.pageSize) * state.pageSize : 0;
-  if (state.chapterOffset > maxOffset) {
-    state.chapterOffset = maxOffset;
-    return loadChapters(novelId);
+  if (offset > maxOffset) {
+    params.set("offset", String(maxOffset));
+    return loadChapters(novelId, params);
   }
-  state.chapters = payload.chapters || [];
-  state.chapterTotal = total;
-  return {...payload, chapters: state.chapters, total, all_chapters: state.chapters, search: {chapters: state.chapters, engine: "server"}, truncated: false};
+  const chapters = payload.chapters || [];
+  return {...payload, chapters, total, offset, all_chapters: chapters, search: {chapters, engine: "server"}, truncated: false};
 }
 
 function renderChapters(payload) {
@@ -1721,10 +1769,9 @@ async function openReader(novelId, chapterNumber, requestedSource) {
 }
 
 function renderReader(novelId, chapterNumber, source, payload) {
-  const previous = payload?.neighbors?.previous ?? neighborChapter(chapterNumber, -1);
-  const next = payload?.neighbors?.next ?? neighborChapter(chapterNumber, 1);
-  const novel = state.novels.find((item) => item.id === novelId) || {};
-  const options = readerSourceOptions();
+  const previous = payload?.neighbors ? payload.neighbors.previous : neighborChapter(chapterNumber, -1);
+  const next = payload?.neighbors ? payload.neighbors.next : neighborChapter(chapterNumber, 1);
+  const novel = state.novels.find((item) => item.id === novelId) || {id: novelId};
   const metrics = readerMetrics(payload, chapterNumber);
   const bookmarkLabel = isBookmarkedLocally(novelId, chapterNumber) ? "Bookmarked" : "Bookmark";
   const novelTitle = displayNovelTitle(novel);
@@ -1745,24 +1792,37 @@ function renderReader(novelId, chapterNumber, source, payload) {
   document.body.dataset.zen = state.zen ? "on" : "off";
   app.innerHTML = `
     <section class="reader-panel ${state.zen ? "zen" : ""}" aria-labelledby="readerChapterHeading">
-      <div class="reader-toolbar reader-chrome"><a class="reader-back-link" href="#/novel/${novelId}">Back</a><strong><span>${escapeHtml(novelTitle)}</span><small>${escapeHtml(chapterLabel)}</small></strong><button id="readerMenuToggle" type="button" aria-haspopup="dialog" aria-controls="readerMenuPanel">Menu</button></div>
+      <div class="reader-toolbar reader-chrome">
+        <a class="reader-back-link" href="#/novel/${encodeURIComponent(novelId)}" aria-label="Back to novel details">Back</a>
+        <strong><span>${escapeHtml(novelTitle)}</span><small>${escapeHtml(chapterLabel)}</small></strong>
+        <div class="reader-toolbar-actions">
+          <button id="readerTopChapterList" type="button" aria-haspopup="dialog" aria-controls="chapterDrawer">Chapters</button>
+          <button id="readerMenuToggle" type="button" aria-label="Reader menu" aria-haspopup="dialog" aria-controls="readerMenuPanel"><span aria-hidden="true">Aa</span><span class="reader-menu-label"> Menu</span></button>
+        </div>
+        <div class="reader-toolbar-progress" aria-hidden="true"><span id="readerToolbarProgress"></span></div>
+      </div>
       <button id="readerFocusExit" class="reader-focus-exit" type="button" ${state.zen ? "" : "hidden"}>Exit Focus</button>
       <div class="reader-backdrop chapter-drawer-backdrop" id="chapterDrawerBackdrop" hidden></div>
       <div class="reader-backdrop reader-menu-backdrop" id="readerMenuBackdrop" hidden></div>
-      ${renderChapterDrawer(novelId, chapterNumber, source)}
+      ${renderChapterDrawer(novelId)}
       ${renderReaderMenuPanel(novelId, chapterNumber, source, payload, metrics, previous, next, bookmarkLabel)}
       ${renderParagraphActionMenu(novelId, chapterNumber, source)}
+      <div class="reader-page">
       <header class="reader-heading">
         <div class="reader-kicker"><a href="#/novel/${encodeURIComponent(novelId)}">${escapeHtml(novelTitle)}</a></div>
         <h1 id="readerChapterHeading">${escapeHtml(chapterLabel)}</h1>
+        ${showTitleDetail ? `<p class="reader-chapter-title">${escapeHtml(detailedTitle)}</p>` : ""}
+        <p class="reader-chapter-meta">${escapeHtml(sourceLabels[source] || source)} <span aria-hidden="true">·</span> ${escapeHtml(metrics.readTime)}</p>
         ${restoreNote}${cacheNote}
       </header>
-      <article class="reader-text" tabindex="-1" aria-live="polite">${renderReaderText(payload, source)}</article>
+      <article class="reader-text" tabindex="-1" aria-labelledby="readerChapterHeading">${renderReaderText(payload, source)}</article>
       <nav class="reader-bottom-nav" aria-label="Chapter navigation">
-        <a class="button" href="${previous ? `#/reader/${encodeURIComponent(novelId)}/${previous}/${source}` : "#"}" ${previous ? "" : "aria-disabled=\"true\""}>Previous Chapter</a>
-        <button id="readerBottomChapterList" type="button">Chapter List</button>
-        <a class="button primary" href="${next ? `#/reader/${encodeURIComponent(novelId)}/${next}/${source}` : "#"}" ${next ? "" : "aria-disabled=\"true\""}>Next Chapter</a>
+        ${previous ? `<a class="button" href="#/reader/${encodeURIComponent(novelId)}/${previous}/${source}"><span aria-hidden="true">←</span> Previous Chapter</a>` : ""}
+        <button id="readerBottomChapterList" type="button" aria-haspopup="dialog" aria-controls="chapterDrawer">Chapter List</button>
+        <button id="readerBottomMenu" type="button" aria-haspopup="dialog" aria-controls="readerMenuPanel">Reader menu</button>
+        ${next ? `<a class="button primary" href="#/reader/${encodeURIComponent(novelId)}/${next}/${source}">Next Chapter <span aria-hidden="true">→</span></a>` : ""}
       </nav>
+      </div>
     </section>`;
   document.querySelectorAll("[data-go]").forEach((button) => button.addEventListener("click", () => { if (button.dataset.go) window.location.hash = `#/reader/${novelId}/${button.dataset.go}/${state.source}`; }));
   document.querySelectorAll("[data-source]").forEach((button) => button.addEventListener("click", () => { window.location.hash = `#/reader/${novelId}/${chapterNumber}/${button.dataset.source}`; }));
@@ -1777,7 +1837,9 @@ function renderReader(novelId, chapterNumber, source, payload) {
     if (label) label.textContent = `${state.fontSize}px`;
     saveRemotePreferencesQuiet();
   });
-  document.querySelector("#readerMenuToggle")?.addEventListener("click", openReaderMenu);
+  for (const id of ["readerMenuToggle", "readerBottomMenu"]) {
+    document.getElementById(id)?.addEventListener("click", () => openReaderMenu(id));
+  }
   document.querySelector("#closeReaderMenu")?.addEventListener("click", closeReaderMenu);
   document.querySelector("#readerMenuBackdrop")?.addEventListener("click", closeReaderMenu);
   document.querySelector("#menuChapterDrawer")?.addEventListener("click", () => { closeReaderMenu(false); openChapterDrawer(); });
@@ -1785,11 +1847,19 @@ function renderReader(novelId, chapterNumber, source, payload) {
   document.querySelector("#menuCopyLink")?.addEventListener("click", () => copyLink(`#/reader/${encodeURIComponent(novelId)}/${chapterNumber}/${source}`));
   document.querySelector("#menuZenToggle")?.addEventListener("click", () => toggleFocusReading(novelId, chapterNumber, source, payload));
   document.querySelector("#readerFocusExit")?.addEventListener("click", () => toggleFocusReading(novelId, chapterNumber, source, payload, false));
-  document.querySelector("#readerBottomChapterList")?.addEventListener("click", openChapterDrawer);
-  document.querySelector("#chapterSearch")?.addEventListener("input", filterChapterDrawer);
+  for (const id of ["readerTopChapterList", "readerBottomChapterList"]) {
+    document.getElementById(id)?.addEventListener("click", () => openChapterDrawer(id));
+  }
+  const chapterDrawer = document.querySelector("#chapterDrawer");
+  const filterChapterDrawer = debounce(() => populateReaderDrawer(chapterDrawer, 0), 160);
+  chapterDrawer?.querySelector("#chapterSearch").addEventListener("input", filterChapterDrawer);
+  chapterDrawer?.querySelector(".chapter-drawer-pagination").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-chapter-offset]");
+    if (button) populateReaderDrawer(chapterDrawer, Number(button.dataset.chapterOffset));
+  });
   document.querySelector("#closeChapterDrawer")?.addEventListener("click", closeChapterDrawer);
   document.querySelector("#chapterDrawerBackdrop")?.addEventListener("click", closeChapterDrawer);
-  document.querySelectorAll("#readerMenuPanel [data-pref]").forEach((field) => field.addEventListener("input", saveReaderPreferenceFromField));
+  document.querySelectorAll("#readerMenuPanel [data-pref]").forEach((field) => field.addEventListener("input", savePreferenceFromField));
   document.querySelectorAll("#readerMenuPanel .pref-switch").forEach((field) => field.addEventListener("keydown", handleSwitchKeydown));
   document.querySelector("#readerTextSearch")?.addEventListener("input", searchReaderText);
   document.querySelector("#readerRetry")?.addEventListener("click", route);
@@ -1807,7 +1877,12 @@ function toggleFocusReading(novelId, chapterNumber, source, payload, force = nul
   saveActiveReaderPosition();
   state.zen = force === null ? !state.zen : Boolean(force);
   renderReader(novelId, chapterNumber, source, payload);
-  if (state.zen) revealFocusExit();
+  if (state.zen) {
+    revealFocusExit();
+    document.getElementById("readerFocusExit")?.focus({preventScroll: true});
+  } else {
+    document.getElementById("readerMenuToggle")?.focus({preventScroll: true});
+  }
 }
 
 function revealFocusExit() {
@@ -1818,9 +1893,6 @@ function revealFocusExit() {
   clearTimeout(revealFocusExit.timer);
   revealFocusExit.timer = setTimeout(() => {
     button.classList.remove("visible");
-    window.setTimeout(() => {
-      if (state.zen && !button.classList.contains("visible")) button.hidden = true;
-    }, 180);
   }, 1900);
 }
 
@@ -1850,26 +1922,9 @@ function renderReaderMenuPanel(novelId, chapterNumber, source, payload, metrics,
   const sourceSwitch = sourceOptions.length > 1
     ? `<div class="segmented reader-source-switch" aria-label="Reader source">${sourceOptions.map((item) => `<button data-source="${item}" class="${item === source ? "active" : ""}" aria-pressed="${item === source ? "true" : "false"}">${sourceLabels[item]}</button>`).join("")}</div>`
     : `<p class="muted">${escapeHtml(sourceLabels[source] || "English")}</p>`;
-  const themeOptions = [
-    ["dark", "Dark"],
-    ["paper", "Light"],
-    ["sepia", "Sepia"],
-    ["oled", "AMOLED"],
-    ["midnight", "Midnight"],
-    ["green-night", "Green Night"],
-  ];
-  const themePicker = `<div class="reader-theme-grid" role="radiogroup" aria-label="Theme">${themeOptions.map(([value, label]) => `<label class="reader-theme-choice"><input data-pref="readerTone" type="radio" name="readerMenuTone" value="${value}" ${pref.readerTone === value ? "checked" : ""}>${label}</label>`).join("")}</div>`;
+  const themePicker = `<div class="palette-grid" role="radiogroup" aria-label="Theme">${paletteOptions("readerTone", pref.readerTone, READER_TONES, "readerMenuTone")}</div>`;
   return `<section class="reader-menu-panel" id="readerMenuPanel" role="dialog" aria-modal="true" aria-labelledby="readerMenuTitle" hidden>
-    <div class="sheet-header reader-menu-header"><div><p class="eyebrow">Reader Menu</p><h2 id="readerMenuTitle">Chapter tools</h2></div><button id="closeReaderMenu" type="button">Close</button></div>
-    <div class="reader-menu-section reader-menu-compact">
-      <h3>Chapter</h3>
-      <div class="reader-menu-actions reader-menu-quick">
-        <button id="menuChapterDrawer" type="button">Table of Contents</button>
-        <button data-go="${previous || ""}" ${previous ? "" : "disabled"} type="button">Previous</button>
-        <button data-go="${next || ""}" ${next ? "" : "disabled"} type="button">Next</button>
-        <button id="menuBackToTop" type="button">Back to Top</button>
-      </div>
-    </div>
+    <div class="sheet-header reader-menu-header"><h2 id="readerMenuTitle">Reader menu</h2><button id="closeReaderMenu" type="button">Close</button></div>
     <div class="reader-menu-section">
       <div class="reader-menu-row"><h3>Text Size</h3><span id="readerMenuFontSizeValue">${state.fontSize}px</span></div>
       <input id="readerMenuFontSize" type="range" min="16" max="27" value="${state.fontSize}" aria-label="Reader text size">
@@ -1877,6 +1932,15 @@ function renderReaderMenuPanel(novelId, chapterNumber, source, payload, metrics,
       ${themePicker}
       <div class="reader-menu-source"><h3>Source</h3>${sourceSwitch}</div>
     </div>
+    <details class="reader-menu-section reader-menu-details">
+      <summary>Chapter navigation</summary>
+      <div class="reader-menu-actions reader-menu-quick">
+        <button id="menuChapterDrawer" type="button">Table of Contents</button>
+        <button data-go="${previous || ""}" ${previous ? "" : "disabled"} type="button">Previous</button>
+        <button data-go="${next || ""}" ${next ? "" : "disabled"} type="button">Next</button>
+        <button id="menuBackToTop" type="button">Back to Top</button>
+      </div>
+    </details>
     <div class="reader-menu-section">
       <h3>Actions</h3>
       <div class="reader-menu-actions">
@@ -1888,18 +1952,16 @@ function renderReaderMenuPanel(novelId, chapterNumber, source, payload, metrics,
     <div class="reader-menu-section">
       <h3>Find in Chapter</h3>
       <label class="reader-find-row">Search<input id="readerTextSearch" type="search" placeholder="Find text in this chapter"></label>
-      <span id="readerSearchCount" class="muted">No search active</span>
+      <span id="readerSearchCount" class="muted" role="status">No search active</span>
     </div>
     <div class="reader-menu-section">
       <a class="button reader-menu-preferences" href="#/settings/reader">Reading Preferences</a>
     </div>
     <details class="reader-menu-section reader-menu-details">
-      <summary>Accessibility</summary>
-      <div class="reader-menu-toggles">
-        ${radioToggle("reduceMotion", pref.reduceMotion, "Reduce motion", "Calmer transitions")}
-        ${radioToggle("contrastFocus", pref.contrastFocus, "High contrast focus", "Stronger keyboard focus")}
-        ${radioToggle("accessibilityComfort", pref.accessibilityComfort, "Comfort reading", "Stable spacing and softer reader chrome")}
-      </div>
+      <summary>Text layout</summary>
+      ${rangeControl("readerLineHeight", "Line spacing", pref.readerLineHeight, 1.55, 2.1, .05, "")}
+      ${rangeControl("readingWidth", "Reading width", pref.readingWidth, 620, 940, 20, "px")}
+      <div class="reader-menu-toggles">${radioToggle("accessibilityComfort", pref.accessibilityComfort, "Keep Reader controls visible", "Controls stay available while scrolling")}</div>
     </details>
     <details class="reader-menu-section reader-menu-details">
       <summary>Reader Information</summary>
@@ -2071,22 +2133,77 @@ function escapeRegExp(value) {
   return String(value || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function renderChapterDrawer(novelId, chapterNumber, source) {
+function renderChapterDrawer(novelId) {
   return `<section class="chapter-drawer" id="chapterDrawer" role="dialog" aria-modal="true" aria-labelledby="chapterDrawerTitle" hidden>
-    <div class="sheet-header"><div><p class="eyebrow">Chapter List</p><h2 id="chapterDrawerTitle">Choose a chapter</h2></div><button id="closeChapterDrawer" type="button">Close</button></div>
+    <div class="sheet-header"><h2 id="chapterDrawerTitle">Chapters</h2><button id="closeChapterDrawer" type="button">Close</button></div>
+    <label class="sr-only" for="chapterSearch">Search chapters</label>
     <input id="chapterSearch" type="search" placeholder="Search chapters">
-    <div class="chapter-drawer-list">${state.chapters.map((chapter) => `<a class="${chapter.chapter_number === chapterNumber ? "current" : ""}" href="#/reader/${novelId}/${chapter.chapter_number}/${source}" data-chapter-row><strong>Chapter ${chapter.chapter_number}</strong><span>${escapeHtml(displayChapterTitle(chapter, source))}</span><small>${chapter.has_english || chapter.has_ai ? "English" : chapter.has_original ? "Original" : "Missing"}</small></a>`).join("")}</div>
+    <div class="chapter-drawer-list"></div>
+    <div class="chapter-drawer-pagination" hidden>
+      <button type="button" id="drawerPrevious" data-chapter-offset="0">Previous page</button>
+      <span role="status" id="drawerPageStatus"></span>
+      <button type="button" id="drawerNext" data-chapter-offset="0">Next page</button>
+    </div>
+    <a class="button chapter-drawer-full-list" href="#/chapters/${encodeURIComponent(novelId)}">Open full chapter list</a>
   </section>`;
 }
 
-function filterChapterDrawer(event) {
-  const query = event.target.value.trim().toLowerCase();
-  document.querySelectorAll("[data-chapter-row]").forEach((row) => {
-    row.hidden = query && !row.textContent.toLowerCase().includes(query);
-  });
+function chapterDrawerRow(novelPath, chapter, current, source) {
+  const number = Number(chapter.chapter_number);
+  const label = `Chapter ${number}`;
+  const title = displayChapterTitle(chapter, source);
+  const variant = chapter.has_english || chapter.has_ai ? "English" : chapter.has_original ? "Original" : "";
+  return `<a ${number === current ? 'class="current" aria-current="page"' : ""} href="#/reader/${novelPath}/${number}/${source}" data-chapter-row><strong>${label}</strong><span>${title === label ? "" : escapeHtml(title)}</span><small>${variant}</small></a>`;
 }
 
-function openChapterDrawer() {
+async function populateReaderDrawer(drawer, offset) {
+  const position = activeReaderPosition;
+  if (!position || !drawer.isConnected) return;
+  const list = drawer.querySelector(".chapter-drawer-list");
+  const search = drawer.querySelector("#chapterSearch");
+  const pager = drawer.querySelector(".chapter-drawer-pagination");
+  const query = search.value.trim();
+  const generation = String(Number(drawer.dataset.chapterRequest || 0) + 1);
+  drawer.dataset.chapterRequest = generation;
+  const active = () => drawer.isConnected && drawer.dataset.chapterRequest === generation && search.value.trim() === query;
+  const {novelId, chapterNumber, source} = position;
+  const novelPath = encodeURIComponent(novelId);
+  const limit = state.pageSize;
+  const params = new URLSearchParams({limit: String(limit), offset: String(offset), view: "all"});
+  if (query) params.set("search", query);
+  list.dataset.state = "loading";
+  list.setAttribute("aria-busy", "true");
+  list.innerHTML = '<p role="status">Loading chapters…</p>';
+  try {
+    const payload = await cachedPublicApi(`/api/novels/${novelPath}/library?${params}`);
+    if (!active()) return;
+    list.dataset.state = "ready";
+    const rows = payload.chapters || [];
+    const total = Number(payload.total || 0);
+    const page = rows.map((chapter) => chapterDrawerRow(novelPath, chapter, chapterNumber, source)).join("");
+    const current = !query && !rows.some((chapter) => chapter.chapter_number === chapterNumber) && position.payload.ok
+      ? chapterDrawerRow(novelPath, {chapter_number: chapterNumber}, chapterNumber, source) : "";
+    list.innerHTML = current + (page || '<p role="status">No chapters match this search.</p>');
+    pager.hidden = total <= limit;
+    const previous = pager.querySelector("#drawerPrevious");
+    const next = pager.querySelector("#drawerNext");
+    previous.disabled = offset === 0;
+    previous.dataset.chapterOffset = String(Math.max(0, offset - limit));
+    next.disabled = offset + rows.length >= total;
+    next.dataset.chapterOffset = String(offset + limit);
+    pager.querySelector("#drawerPageStatus").textContent = total ? `${offset + 1}–${offset + rows.length} of ${total}` : "";
+    if (pager.contains(document.activeElement) && document.activeElement.disabled) search.focus({preventScroll: true});
+  } catch {
+    if (!active()) return;
+    delete list.dataset.state;
+    pager.hidden = true;
+    list.innerHTML = '<p role="status">Chapters unavailable. Use the full chapter list or reopen this menu to retry.</p>';
+  } finally {
+    if (active()) list.removeAttribute("aria-busy");
+  }
+}
+
+function openChapterDrawer(returnTo = "readerMenuToggle") {
   const drawer = document.querySelector("#chapterDrawer");
   const backdrop = document.querySelector("#chapterDrawerBackdrop");
   if (!drawer) return;
@@ -2095,9 +2212,9 @@ function openChapterDrawer() {
   drawer.classList.add("open");
   backdrop?.classList.add("open");
   document.body.dataset.readerOverlay = "open";
-  drawer.dataset.restoreFocus = "readerMenuToggle";
+  drawer.dataset.restoreFocus = returnTo;
   document.querySelector("#chapterSearch")?.focus();
-  document.querySelector(".chapter-drawer .current")?.scrollIntoView({block: "center"});
+  if (!drawer.querySelector(".chapter-drawer-list").dataset.state) populateReaderDrawer(drawer, 0);
 }
 
 function closeChapterDrawer() {
@@ -2112,7 +2229,7 @@ function closeChapterDrawer() {
   });
 }
 
-function openReaderMenu() {
+function openReaderMenu(returnTo = "readerMenuToggle") {
   const menu = document.querySelector("#readerMenuPanel");
   const backdrop = document.querySelector("#readerMenuBackdrop");
   if (!menu) return;
@@ -2121,7 +2238,7 @@ function openReaderMenu() {
   menu.classList.add("open");
   backdrop?.classList.add("open");
   document.body.dataset.readerOverlay = "open";
-  menu.dataset.restoreFocus = "readerMenuToggle";
+  menu.dataset.restoreFocus = returnTo;
   menu.querySelector("button, a, input, select")?.focus();
 }
 
@@ -3418,8 +3535,8 @@ function openSettings(section = "", intent = "") {
     <section class="settings-subpage">
       <a class="settings-back" href="#/settings">Back to Settings</a>
       <div class="settings-subpage-heading"><p class="eyebrow">Settings</p><h1>${escapeHtml(sections.find(([key]) => key === activeSection)?.[1] || "Settings")}</h1></div>
-      <nav class="settings-nav">
-        ${sections.map(([key, label]) => `<a class="${activeSection === key ? "active" : ""}" href="#/settings/${key}">${label}</a>`).join("")}
+      <nav class="settings-nav" aria-label="Settings categories">
+        ${sections.map(([key, label]) => `<a ${activeSection === key ? 'class="active" aria-current="page"' : ""} href="#/settings/${key}">${label}</a>`).join("")}
       </nav>
       ${renderSettingsSection(activeSection, pref, intent)}
     </section>`;
@@ -3432,12 +3549,17 @@ function openSettings(section = "", intent = "") {
     toast("Offline reader cache cleared.");
   });
   document.querySelector("#resetPrefs")?.addEventListener("click", () => {
-    state.preferences = defaultPreferences();
-    localStorage.setItem("gt-preferences", JSON.stringify(state.preferences));
-    applyPreferences();
+    const defaults = defaultPreferences();
+    const keys = activeSection === "reader" ? READER_PREFS
+      : activeSection === "appearance" ? ["theme", "accent", "density", "interfaceBlur", "reduceMotion", "contrastFocus"]
+      : ["readerFontSize", "readerLineHeight", "reduceMotion", "contrastFocus", "accessibilityComfort"];
+    for (const key of keys) state.preferences[key] = defaults[key];
+    persistReadingPreferences();
     openSettings(activeSection);
+    document.getElementById("resetPrefs")?.focus({preventScroll: true});
     toast("Preferences reset.");
   });
+  restoreScrollPosition();
 }
 
 function renderSettingsSection(section, pref, intent = "") {
@@ -3453,15 +3575,21 @@ function renderSettingsSection(section, pref, intent = "") {
   return renderAppearanceSettings(pref);
 }
 
+function paletteOptions(key, selected, choices, name = key) {
+  return choices.map(([id, label]) => `<label class="palette-option" data-tone-sample="${id}"${id === "oled" ? ' title="Pure black for OLED and AMOLED displays"' : ""}><input type="radio" data-pref="${key}" name="${name}" value="${id}" ${selected === id ? "checked" : ""}><span>${label}</span></label>`).join("");
+}
+
 function renderAppearanceSettings(pref) {
-  return `<section class="studio-panel">
-    <div class="studio-heading"><h2>Appearance</h2><span>${state.account ? "Saved to account when possible" : "Saved locally"}</span></div>
-    <h3>Basic</h3>
-    <div class="choice-grid">${["obsidian", "forest", "midnight", "warm-dark", "light"].map((item) => radioCard("theme", item, pref.theme, titleCase(item), "visual theme")).join("")}</div>
-    <h3>Accent</h3>
-    <div class="swatch-row">${["green", "teal", "blue", "purple", "amber"].map((item) => `<label class="swatch ${pref.accent === item ? "active" : ""}" data-accent-swatch="${item}"><input data-pref="accent" type="radio" name="accent" value="${item}" ${pref.accent === item ? "checked" : ""}><span></span>${titleCase(item)}</label>`).join("")}</div>
-    <details open><summary>Advanced</summary><div class="preview-grid">${["compact", "comfortable", "spacious"].map((item) => radioCard("density", item, pref.density, `${titleCase(item)} density`, "spacing preview")).join("")}${radioToggle("interfaceBlur", pref.interfaceBlur, "Interface blur", "Soft translucent surfaces")}${radioToggle("reduceMotion", pref.reduceMotion, "Reduce motion", "Disable interface animation")}${radioToggle("contrastFocus", pref.contrastFocus, "High contrast focus", "Stronger keyboard focus")}</div></details>
-    <div class="actions"><button id="resetPrefs" type="button">Reset to defaults</button></div>
+  return `<section class="studio-panel simple-settings">
+    <fieldset><legend>Application theme</legend><div class="palette-grid">${paletteOptions("theme", pref.theme, THEME_OPTIONS)}</div></fieldset>
+    <fieldset><legend>Accent</legend><div class="palette-grid">${ACCENT_OPTIONS.map((item) => `<label class="palette-option accent-option" data-accent-swatch="${item}"><input data-pref="accent" type="radio" name="accent" value="${item}" ${pref.accent === item ? "checked" : ""}><span>${titleCase(item)}</span></label>`).join("")}</div></fieldset>
+    <details><summary>Advanced appearance</summary><div class="preview-grid">
+      ${["compact", "comfortable", "spacious"].map((item) => radioCard("density", item, pref.density, `${titleCase(item)} spacing`, "Application density")).join("")}
+      ${radioToggle("interfaceBlur", pref.interfaceBlur, "Blur behind dialogs", "Softens the view behind search and Reader dialogs")}
+      ${radioToggle("reduceMotion", pref.reduceMotion, "Reduce motion", "Minimize interface animation")}
+      ${radioToggle("contrastFocus", pref.contrastFocus, "Stronger focus outline", "Make keyboard focus easier to see")}
+    </div></details>
+    <div class="actions"><button id="resetPrefs" type="button">Reset appearance</button></div>
   </section>`;
 }
 
@@ -3550,22 +3678,28 @@ function renderLibrarySettings(pref) {
 }
 
 function renderReaderSettings(pref) {
-  return `<section class="studio-panel">
-    <div class="studio-heading"><h2>Reader</h2><span>Live reading preview</span></div>
-    <article class="reader-preview"><p>Chapter text appears here with your current font, spacing, width, and theme.</p><p>Use the controls below to shape long reading sessions without crowding the Reader itself.</p></article>
-    <h3>Basic</h3>
-    <div class="choice-grid">${["paper", "sepia", "dark", "oled", "green-night", "midnight"].map((item) => radioCard("readerTone", item, pref.readerTone, titleCase(item), "reader theme")).join("")}</div>
-    <div class="form-grid">${rangeControl("readerFontSize", "Font size", pref.readerFontSize, 16, 25, 1, "px")}${rangeControl("readingWidth", "Reading width", pref.readingWidth, 620, 940, 20, "px")}</div>
-    <details open><summary>Advanced</summary><div class="form-grid">
-      <label>Font family<select data-pref="readerFont">${["serif", "sans", "system"].map((item) => `<option value="${item}" ${pref.readerFont === item ? "selected" : ""}>${titleCase(item)}</option>`).join("")}</select></label>
-      ${rangeControl("readerLineHeight", "Line height", pref.readerLineHeight, 1.55, 2.1, 0.05, "")}
-      ${rangeControl("paragraphSpacing", "Paragraph spacing", pref.paragraphSpacing, 0.85, 1.6, 0.05, "em")}
-      <label>Alignment<select data-pref="textAlign">${["left", "justify"].map((item) => `<option value="${item}" ${pref.textAlign === item ? "selected" : ""}>${titleCase(item)}</option>`).join("")}</select></label>
-      ${radioToggle("reduceMotion", pref.reduceMotion, "Reduce motion", "Calmer reader transitions")}
-      ${radioToggle("contrastFocus", pref.contrastFocus, "High contrast focus", "Stronger keyboard focus in Reader")}
-      ${radioToggle("accessibilityComfort", pref.accessibilityComfort, "Comfort reading", "Favor stable spacing and calmer reader chrome")}
-    </div></details>
-    <div class="actions"><button id="resetPrefs" type="button">Reset to defaults</button></div>
+  return `<section class="studio-panel simple-settings reader-settings">
+    <div class="reader-settings-controls">
+      <fieldset><legend>Reader theme</legend>
+        <div class="palette-grid">${paletteOptions("readerTone", pref.readerTone, READER_TONES)}</div>
+      </fieldset>
+      <fieldset><legend>Text and spacing</legend><div class="form-grid">
+        ${rangeControl("readerFontSize", "Font size", pref.readerFontSize, 16, 27, 1, "px")}
+        ${rangeControl("readerLineHeight", "Line spacing", pref.readerLineHeight, 1.55, 2.1, 0.05, "")}
+        ${rangeControl("readingWidth", "Reading width", pref.readingWidth, 620, 940, 20, "px")}
+      </div></fieldset>
+      <details><summary>Advanced reading settings</summary><div class="form-grid">
+        <label>Font family<select data-pref="readerFont">${["serif", "sans", "system"].map((item) => `<option value="${item}" ${pref.readerFont === item ? "selected" : ""}>${titleCase(item)}</option>`).join("")}</select></label>
+        <label>Alignment<select data-pref="textAlign">${["left", "justify"].map((item) => `<option value="${item}" ${pref.textAlign === item ? "selected" : ""}>${titleCase(item)}</option>`).join("")}</select></label>
+        ${rangeControl("paragraphSpacing", "Paragraph spacing", pref.paragraphSpacing, .85, 1.6, .05, "em")}
+        ${radioToggle("accessibilityComfort", pref.accessibilityComfort, "Keep Reader controls visible", "Controls stay available while scrolling")}
+      </div></details>
+      <div class="actions"><button id="resetPrefs" type="button">Reset reading settings</button></div>
+    </div>
+    <aside class="reader-settings-preview" aria-labelledby="readingPreviewTitle">
+      <h2 id="readingPreviewTitle">Live preview</h2>
+      <article class="reader-preview" data-palette="${pref.readerTone}"><p>The rain eased just before dawn. Along the river, the roofs of the houses began to catch the light.</p><p>She left the map open on the table and went down to the water.</p></article>
+    </aside>
   </section>`;
 }
 
@@ -3971,7 +4105,7 @@ function bindReaderChrome() {
   document.body.dataset.readerChrome = "visible";
   readerChromeHandler = () => {
     closeParagraphMenu(false);
-    if (state.preferences.reduceMotion || !window.location.hash.startsWith("#/reader/")) return;
+    if (state.preferences.reduceMotion || state.preferences.accessibilityComfort || !window.location.hash.startsWith("#/reader/")) return;
     const current = window.scrollY;
     const movingDown = current > lastReaderScrollY + 18;
     const movingUp = current < lastReaderScrollY - 8;
@@ -3989,9 +4123,11 @@ function bindReaderChrome() {
 function updateReaderProgressUi(percent = readerScrollPercent()) {
   const rounded = Math.round(percent);
   const text = document.querySelector("#readerProgressText");
-  const bar = document.querySelector("#readerScrollProgress");
   if (text) text.textContent = `${rounded}%`;
-  if (bar) bar.style.width = `${rounded}%`;
+  for (const id of ["readerScrollProgress", "readerToolbarProgress"]) {
+    const bar = document.getElementById(id);
+    if (bar) bar.style.width = `${rounded}%`;
+  }
 }
 
 function updateBackToTop() {
@@ -4092,9 +4228,13 @@ function preferredSource(chapter) {
 }
 
 function neighborChapter(chapterNumber, direction) {
+  const position = activeReaderPosition;
+  if (position?.chapterNumber === Number(chapterNumber) && position.novelId === state.currentNovelId && position.payload.neighbors) {
+    return position.payload.neighbors[direction < 0 ? "previous" : "next"];
+  }
+  if (state.chapterListNovelId !== state.currentNovelId) return null;
   const index = state.chapters.findIndex((item) => item.chapter_number === Number(chapterNumber));
-  const target = state.chapters[index + direction];
-  return target ? target.chapter_number : null;
+  return index < 0 ? null : state.chapters[index + direction]?.chapter_number ?? null;
 }
 
 function paragraphs(text) {
@@ -4548,7 +4688,9 @@ function saveScrollPosition() {
 
 function restoreScrollPosition(key = window.location.hash || "#/home") {
   const saved = Number(sessionStorage.getItem(`gt-scroll:${key}`) || 0);
-  if (saved > 0) requestAnimationFrame(() => window.scrollTo({top: saved, behavior: "auto"}));
+  requestAnimationFrame(() => {
+    if ((window.location.hash || "#/home") === key) window.scrollTo({top: saved, behavior: "instant"});
+  });
 }
 
 function delay(ms) {
@@ -4582,11 +4724,11 @@ function defaultPreferences() {
     accessibilityComfort: false,
     interfaceBlur: true,
     readerFont: "serif",
-    readerFontSize: Number(localStorage.getItem("gt-reader-font") || 20),
+    readerFontSize: 20,
     readerLineHeight: 1.72,
     paragraphSpacing: 0.95,
     readingWidth: 760,
-    readerTone: "dark",
+    readerTone: "obsidian",
     textAlign: "left",
     settingsDepth: "basic",
     notifyReading: true,
@@ -4612,30 +4754,53 @@ function defaultPreferences() {
   };
 }
 
+function paletteId(value, choices) {
+  const id = Object.hasOwn(THEME_ALIASES, value) ? THEME_ALIASES[value] : value;
+  return choices.some(([key]) => key === id) ? id : "obsidian";
+}
+
+function normalizePalettePreferences(pref) {
+  pref.theme = paletteId(pref.theme, THEME_OPTIONS);
+  pref.readerTone = paletteId(pref.readerTone, READER_TONES);
+  if (!ACCENT_OPTIONS.includes(pref.accent)) pref.accent = "green";
+  pref.readerFontSize = clamp(Number(pref.readerFontSize) || 20, 16, 27);
+  return pref;
+}
+
 function loadPreferences() {
   try {
-    return {...defaultPreferences(), ...JSON.parse(localStorage.getItem("gt-preferences") || "{}")};
+    return normalizePalettePreferences({...defaultPreferences(),
+      readerFontSize: Number(localStorage.getItem("gt-reader-font")) || 20,
+      ...JSON.parse(localStorage.getItem("gt-preferences") || "{}")});
   } catch {
     return defaultPreferences();
   }
 }
 
-function savePreferenceFromField(event) {
-  const key = event.currentTarget.dataset.pref;
-  let value = event.currentTarget.type === "checkbox" ? event.currentTarget.checked : event.currentTarget.value;
-  if (["readerLineHeight", "paragraphSpacing", "readingWidth", "readerFontSize"].includes(key)) value = Number(value);
-  state.preferences[key] = value;
-  if (key === "readerFontSize") {
-    state.fontSize = value;
-    localStorage.setItem("gt-reader-font", String(value));
-  }
-  const valueLabel = document.querySelector(`[data-range-value="${CSS.escape(key)}"]`);
-  if (valueLabel) valueLabel.textContent = `${value}${key === "readerFontSize" || key === "readingWidth" ? "px" : key === "paragraphSpacing" ? "em" : ""}`;
-  syncPreferenceSwitchUi(event.currentTarget, value);
+function persistReadingPreferences() {
+  state.fontSize = state.preferences.readerFontSize;
+  localStorage.setItem("gt-reader-font", String(state.fontSize));
   localStorage.setItem("gt-preferences", JSON.stringify(state.preferences));
   applyPreferences();
-  saveRemotePreferences();
-  toast("Preferences saved.");
+  saveRemotePreferencesQuiet();
+}
+
+function savePreferenceFromField(event) {
+  const field = event.currentTarget;
+  const key = field.dataset.pref;
+  const value = field.type === "checkbox" ? field.checked : field.type === "range" ? Number(field.value) : field.value;
+  state.preferences[key] = value;
+  const label = document.querySelector(`[data-range-value="${CSS.escape(key)}"]`);
+  if (label) label.textContent = `${value}${key === "readerFontSize" || key === "readingWidth" ? "px" : key === "paragraphSpacing" ? "em" : ""}`;
+  if (key === "readerFontSize") {
+    const slider = document.querySelector("#readerMenuFontSize");
+    if (slider) slider.value = String(value);
+  }
+  for (const radio of document.querySelectorAll(`input[type="radio"][data-pref="${CSS.escape(key)}"]`)) {
+    radio.closest(".choice-card")?.classList.toggle("active", radio.checked);
+  }
+  syncPreferenceSwitchUi(field, value);
+  persistReadingPreferences();
 }
 
 async function saveRemotePreferences() {
@@ -4649,22 +4814,7 @@ async function saveRemotePreferences() {
 
 const saveRemotePreferencesQuiet = debounce(() => saveRemotePreferences(), 1200);
 
-function saveReaderPreferenceFromField(event) {
-  const key = event.currentTarget.dataset.pref;
-  let value = event.currentTarget.type === "checkbox" ? event.currentTarget.checked : event.currentTarget.value;
-  if (["readerLineHeight", "paragraphSpacing", "readingWidth", "readerFontSize"].includes(key)) value = Number(value);
-  state.preferences[key] = value;
-  if (key === "readerFontSize") {
-    state.fontSize = value;
-    localStorage.setItem("gt-reader-font", String(value));
-    const slider = document.querySelector("#readerMenuFontSize");
-    if (slider) slider.value = String(value);
-  }
-  syncPreferenceSwitchUi(event.currentTarget, value);
-  localStorage.setItem("gt-preferences", JSON.stringify(state.preferences));
-  applyPreferences();
-  saveRemotePreferencesQuiet();
-}
+
 
 function syncPreferenceSwitchUi(field, value = field?.checked) {
   if (!field || field.type !== "checkbox") return;
@@ -4778,8 +4928,17 @@ async function exitAdminMode() {
   toast("Exited Admin Mode.");
 }
 
+function applyActivePalette() {
+  const body = document.body;
+  body.dataset.palette = body.dataset.route === "reader" ? state.preferences.readerTone : state.preferences.theme;
+}
+
 function applyPreferences() {
   const pref = state.preferences;
+  state.fontSize = pref.readerFontSize;
+  applyActivePalette();
+  const preview = document.querySelector(".reader-settings .reader-preview");
+  if (preview) preview.dataset.palette = pref.readerTone;
   document.body.dataset.theme = pref.theme;
   document.body.dataset.accent = pref.accent;
   document.body.dataset.density = pref.density;
@@ -4795,6 +4954,8 @@ function applyPreferences() {
   document.documentElement.style.setProperty("--reader-line-height", String(pref.readerLineHeight));
   document.documentElement.style.setProperty("--reader-paragraph-spacing", `${pref.paragraphSpacing}em`);
   document.documentElement.style.setProperty("--reader-width", `${pref.readingWidth}px`);
+  const previewWidth = clamp(Number(pref.readingWidth) || 760, 620, 940);
+  document.documentElement.style.setProperty("--reader-preview-measure", `${(previewWidth / 940) * 100}%`);
   document.documentElement.style.setProperty("--reader-align", pref.textAlign);
   document.body.dataset.readerFont = pref.readerFont;
   document.body.dataset.readerTone = pref.readerTone;
@@ -4805,12 +4966,22 @@ function bindShellControls() {
   document.querySelector("#globalSearchBtn")?.addEventListener("click", openCommandPalette);
   document.querySelector("#jobCenterBtn")?.addEventListener("click", () => { window.location.hash = canTranslate() ? "#/activity" : "#/settings/account"; });
   document.addEventListener("click", (event) => {
-    if (profileMenu?.open && !profileMenu.contains(event.target)) profileMenu.open = false;
+    if (profileMenu?.open && !profileMenu.contains(event.target) && !event.target.closest("[data-mobile-menu]")) profileMenu.open = false;
   });
-  profileMenu?.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape") return;
-    event.preventDefault();
-    profileMenu.open = false;
+  accountBtn?.addEventListener("click", () => { profileMenuOpener = accountBtn; });
+  mobileBottomNav?.addEventListener("click", (event) => {
+    const opener = event.target.closest("[data-mobile-menu]");
+    if (!profileMenu || !opener) return;
+    if (profileMenu.open) {
+      dismissProfileMenu();
+      return;
+    }
+    profileMenuOpener = opener;
+    profileMenu.open = true;
+    document.getElementById("profileMenuClose")?.focus({preventScroll: true});
+  });
+  profileMenu?.addEventListener("toggle", () => {
+    mobileBottomNav?.querySelector("[data-mobile-menu]")?.setAttribute("aria-expanded", String(profileMenu.open));
   });
   commandInput?.addEventListener("input", renderCommandResults);
   commandInput?.addEventListener("keydown", closeCommandPaletteOnEscape);
@@ -4834,16 +5005,12 @@ function bindShellControls() {
   commandDialog?.addEventListener("close", () => {
     if (commandInput) commandInput.value = "";
     renderMobileBottomNav(activeRouteName());
-    if (commandPaletteClosingFromPop) return;
-    if (commandPaletteOpenFromHistory) {
-      commandPaletteOpenFromHistory = false;
-      history.back();
-    }
   });
   document.addEventListener("keydown", (event) => {
     const target = event.target;
     const typing = target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName);
-    if (event.key === "Escape" && !document.querySelector("#paragraphActionMenu")?.hidden) {
+    const paragraphMenu = document.querySelector("#paragraphActionMenu");
+    if (event.key === "Escape" && paragraphMenu && !paragraphMenu.hidden) {
       event.preventDefault();
       closeParagraphMenu();
       return;
@@ -4855,7 +5022,25 @@ function bindShellControls() {
     }
     if (event.key === "Escape" && profileMenu?.open) {
       event.preventDefault();
-      profileMenu.open = false;
+      dismissProfileMenu();
+      return;
+    }
+    const readerDialog = document.querySelector("#chapterDrawer.open, #readerMenuPanel.open");
+    if (readerDialog) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        if (readerDialog.id === "chapterDrawer") closeChapterDrawer();
+        else closeReaderMenu();
+      } else if (event.key === "Tab") {
+        const controls = [...readerDialog.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), summary')]
+          .filter((control) => control.getClientRects().length && (control.type !== "radio" || control.checked));
+        const first = controls[0];
+        const last = controls.at(-1);
+        if (!readerDialog.contains(target) || (event.shiftKey ? target === first : target === last)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first)?.focus();
+        }
+      }
       return;
     }
     if (state.preferences.keyboardShortcuts && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
@@ -4904,26 +5089,10 @@ function bindShellControls() {
       }
       if (event.key.toLowerCase() === "b") saveBookmark(novelId, chapter);
     }
-    if (state.preferences.keyboardShortcuts && window.location.hash.startsWith("#/reader/") && event.key === "Escape") {
-      const drawer = document.querySelector("#chapterDrawer");
-      const menu = document.querySelector("#readerMenuPanel");
-      if (drawer && !drawer.hidden) {
-        event.preventDefault();
-        closeChapterDrawer();
-      } else if (menu && !menu.hidden) {
-        event.preventDefault();
-        closeReaderMenu();
-      } else if (state.zen) {
-        event.preventDefault();
-        state.zen = false;
-        document.body.dataset.zen = "off";
-        document.querySelector(".reader-panel")?.classList.remove("zen");
-        const focusExit = document.querySelector("#readerFocusExit");
-        if (focusExit) {
-          focusExit.classList.remove("visible");
-          focusExit.hidden = true;
-        }
-      }
+    if (window.location.hash.startsWith("#/reader/") && event.key === "Escape" && state.zen) {
+      event.preventDefault();
+      const position = activeReaderPosition;
+      if (position) toggleFocusReading(position.novelId, position.chapterNumber, position.source, position.payload, false);
     }
   });
   document.addEventListener("pointerdown", (event) => {
@@ -4943,44 +5112,18 @@ function openCommandPalette() {
   if (!commandDialog || !commandInput) return;
   if (profileMenu) profileMenu.open = false;
   renderCommandResults();
-  if (!commandDialog.open) {
-    commandPaletteOpenFromHistory = true;
-    history.pushState({commandPalette: true}, "", window.location.href);
-    commandDialog.showModal();
-  }
+  if (!commandDialog.open) commandDialog.showModal();
   commandInput.focus();
-  renderMobileBottomNav("search");
 }
 
 function closeCommandPalette() {
-  if (!commandDialog) return;
-  const restoreHistory = commandPaletteOpenFromHistory;
-  commandPaletteOpenFromHistory = false;
-  commandPaletteClosingFromPop = restoreHistory;
-  if (commandDialog.open) commandDialog.close();
-  if (restoreHistory) {
-    history.back();
-    setTimeout(() => { commandPaletteClosingFromPop = false; }, 0);
-  }
-}
-
-function closeCommandPaletteFromHistory() {
-  if (!commandDialog?.open) return;
-  commandPaletteClosingFromPop = true;
-  commandPaletteOpenFromHistory = false;
-  commandDialog.close();
-  setTimeout(() => { commandPaletteClosingFromPop = false; }, 0);
+  if (commandDialog?.open) commandDialog.close();
 }
 
 function navigateFromCommandPalette(href) {
   if (!href) return;
-  commandPaletteClosingFromPop = true;
-  commandPaletteOpenFromHistory = false;
-  if (commandDialog?.open) commandDialog.close();
-  history.replaceState(null, "", href);
-  activeRouteKey = window.location.hash || "#/home";
-  route();
-  setTimeout(() => { commandPaletteClosingFromPop = false; }, 0);
+  closeCommandPalette();
+  window.location.hash = href;
 }
 
 function showShortcutHelp() {
@@ -5098,6 +5241,10 @@ window.addEventListener("hashchange", () => {
   flushReaderProgress();
   closeParagraphMenu(false);
   activeRouteKey = window.location.hash || "#/home";
+  if (profileMenu) profileMenu.open = false;
+  closeCommandPalette();
+  document.body.dataset.readerOverlay = "closed";
+  if (!activeRouteKey.startsWith("#/reader/")) document.body.dataset.zen = "off";
   if (!activeRouteKey.startsWith("#/reader/") && readerScrollHandler) {
     window.removeEventListener("scroll", readerScrollHandler);
     readerScrollHandler = null;
@@ -5129,10 +5276,11 @@ window.addEventListener("pagehide", () => {
   flushReaderProgress();
 });
 window.addEventListener("popstate", () => {
-  if (commandDialog?.open) closeCommandPaletteFromHistory();
+  closeCommandPalette();
 });
 window.addEventListener("DOMContentLoaded", async () => {
   applyBranding();
+  history.scrollRestoration = "manual";
   registerServiceWorker();
   applyPreferences();
   bindShellControls();
@@ -5142,10 +5290,16 @@ window.addEventListener("DOMContentLoaded", async () => {
 });
 
 async function bootstrapSessionState() {
+  const previousRole = state.role;
+  const previousAdmin = state.admin;
+  const previousUser = state.account?.user_id;
   await loadAuth();
   await refreshSession();
   const current = window.location.hash || "#/home";
-  if (["#/home", "#/library", "#/settings", "#/settings/account"].includes(current)) route();
+  const capabilitiesChanged = previousRole !== state.role || previousAdmin !== state.admin || previousUser !== state.account?.user_id;
+  const accountRoute = ["#/settings/account", "#/account", "#/login", "#/signup", "#/forgot-password", "#/reset-password"].includes(current);
+  const capabilityRoute = /^#\/(home|library|settings|novels|admin)(?:$|[/?])/.test(current);
+  if (accountRoute || (capabilitiesChanged && capabilityRoute)) route();
   else if (current.startsWith("#/reader/")) {
     const requested = current.split("/")[4]?.split("?")[0];
     if (["reference", "original"].includes(requested) && canViewReference() && state.source !== requested) route();
