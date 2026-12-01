@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "project": "IAmGodTranslator",
+  "governing_protocol": "Control Protocol v1",
+  "snapshot_kind": "baseline-scoped (not live)",
+  "observed_main_sha": "f0ca779677881acdc3368a20f65c143527dbb8cf",
+  "authoritative_sources": [
+    "IAmGodTranslator_Render_Deploy/README.md",
+    "IAmGodTranslator_Render_Deploy/V12_PRODUCT_COMPLETION_ROADMAP.md",
+    "docs/control/project-context.md"
+  ],
+  "known_open_items": [
+    "Uncommitted UI review ZIP not yet GitHub-integrated",
+    "Stacked v12 draft PR ancestry and tests need separate qualification",
+    "Physical iPhone acceptance deferred",
+    "Ubuntu VM 100 administrator recovery and backup/restore unverified"
+  ],
+  "milestones": [
+    {
+      "id": "CONTROL-FOUNDATION-01",
+      "name": "Adopt shared Control v1 repository harness",
+      "risk_tier": "R2",
+      "acceptance_gates": [
+        {
+          "id": "F1",
+          "description": "Candidate file scope independently reviewed against baseline",
+          "state": "UNKNOWN"
+        },
+        {
+          "id": "F2",
+          "description": "Foundation validation and negative checks independently pass on exact head",
+          "state": "UNKNOWN"
+        },
+        {
+          "id": "F3",
+          "description": "Project-specific contracts and future branch integration reviewed",
+          "state": "UNKNOWN"
+        },
+        {
+          "id": "F4",
+          "description": "Owner authorizes protected-branch merge separately",
+          "state": "UNKNOWN"
+        }
+      ]
+    }
+  ]
+}

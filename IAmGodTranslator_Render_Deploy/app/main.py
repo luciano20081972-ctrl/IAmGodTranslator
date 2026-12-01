@@ -39,8 +39,9 @@ from app.recovery import parse_uploads, recovery_request, recovery_diagnostic, r
 
 VERSION = "11.6.2"
 DESKTOP_API_VERSION = "11.6.2"
-BUILD_MARKER = os.getenv("IAGT_BUILD_MARKER") or "v11.6.1-mobile-home-20260831"
 ROOT = Path(__file__).resolve().parents[1]
+FRONTEND_BUILD_ID = (ROOT / "config/frontend_build_id").read_text(encoding="ascii").strip()
+BUILD_MARKER = os.getenv("IAGT_BUILD_MARKER") or FRONTEND_BUILD_ID
 ADMIN_PASSWORD_SECRET_FILE = "/run/secrets/admin_password"
 ADMIN_SESSION_SECRET_FILE = "/run/secrets/admin_session_secret"
 SESSION_COOKIE = "gt_admin_session"
@@ -261,21 +262,12 @@ def healthz() -> dict[str, object]:
 
 
 @app.get("/manifest.webmanifest")
-def web_manifest() -> JSONResponse:
-    manifest = {
-        "name": "IAmGodTranslator",
-        "short_name": "IAG Reader",
-        "description": "Private novel reading, translation, and acquisition workspace.",
-        "start_url": "/#/home",
-        "scope": "/",
-        "display": "standalone",
-        "background_color": "#030a1a",
-        "theme_color": "#0a36c9",
-        "icons": [
-            {"src": "/static/icons/dark-hour-icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable"}
-        ],
-    }
-    return JSONResponse(manifest, headers={"Cache-Control": "public, max-age=3600"})
+def web_manifest() -> Response:
+    return Response(
+        (ROOT / "config" / "manifest.webmanifest").read_bytes(),
+        media_type="application/json",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
 
 
 @app.get("/sw.js")
@@ -309,6 +301,9 @@ def health() -> dict[str, object]:
             "ok": False,
             "version": VERSION,
             "build_marker": BUILD_MARKER,
+            "frontend_build_id": FRONTEND_BUILD_ID,
+            "deployment_id": os.getenv("IAGT_DEPLOYMENT_ID"),
+            "deployment_source_commit": os.getenv("RENDER_GIT_COMMIT"),
             "database": "unreachable",
             "schema": database.config.schema,
             "error": exc.__class__.__name__,
@@ -317,6 +312,9 @@ def health() -> dict[str, object]:
         "ok": True,
         "version": VERSION,
         "build_marker": BUILD_MARKER,
+        "frontend_build_id": FRONTEND_BUILD_ID,
+        "deployment_id": os.getenv("IAGT_DEPLOYMENT_ID"),
+        "deployment_source_commit": os.getenv("RENDER_GIT_COMMIT"),
         "database": "reachable" if reachable else "unreachable",
         "schema": database.config.schema,
     }
@@ -443,22 +441,47 @@ def account_home(request: Request) -> dict[str, object]:
     user = require_user(request)
     return {
         "ok": True,
-        "continue_reading": database.reading_progress(user.user_id),
+        "continue_reading": visible_reading_progress(request, user, database.reading_progress(user.user_id)),
         "history": database.reading_history(user.user_id, limit=10),
         "bookmarks": database.bookmarks(user.user_id),
         "favorites": database.favorites(user.user_id),
     }
 
 
+def visible_reading_progress(
+    request: Request, user: RequestUser, progress: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    if progress and progress["source"] == "reference" and not can_access_reference_progress(request, user):
+        return {key: value for key, value in progress.items() if key != "locator"}
+    return progress
+
+
+def can_access_reference_progress(request: Request, user: RequestUser) -> bool:
+    return user.role in {"translator", "admin"} or valid_admin_cookie(request)
+
+
+@app.get("/api/account/progress")
+def account_reading_progress(request: Request, novel_id: str = Query(..., min_length=1)) -> dict[str, object]:
+    user = require_user(request)
+    progress = visible_reading_progress(request, user, database.reading_progress(user.user_id, novel_id))
+    return {"ok": True, "account_id": user.user_id, "progress": progress}
+
+
 @app.put("/api/account/progress")
 def save_reading_progress(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, object]:
     user = require_user(request)
+    if "expected_account_id" in payload and payload["expected_account_id"] != user.user_id:
+        raise HTTPException(status_code=409, detail="reading_progress_account_changed")
+    source = str(payload.get("source") or "ai")
+    if source == "reference" and not can_access_reference_progress(request, user):
+        raise HTTPException(status_code=401, detail="translator_required")
     progress = database.save_reading_progress(
         user.user_id,
         str(payload.get("novel_id") or ""),
         int(payload.get("chapter_number") or 0),
-        str(payload.get("source") or "ai"),
+        source,
         float(payload.get("scroll_percent") or 0),
+        payload.get("locator"),
     )
     return {"ok": True, "progress": progress}
 

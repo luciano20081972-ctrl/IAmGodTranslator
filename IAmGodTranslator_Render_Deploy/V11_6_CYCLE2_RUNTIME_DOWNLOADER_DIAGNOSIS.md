@@ -18,7 +18,8 @@ python -m venv .venv-cycle2
 FastAPI launched successfully against isolated SQLite:
 
 ```powershell
-$env:DATABASE_URL='sqlite:///C:/Users/lucia/AppData/Local/Temp/iagt-v11-6-cycle2.sqlite'
+$sqlitePath = (Join-Path $env:TEMP 'iagt-v11-6-cycle2.sqlite').Replace('\', '/')
+Set-Item -LiteralPath Env:DATABASE_URL -Value "sqlite:///$sqlitePath"
 $env:AUTH_ENABLED='false'
 $env:TRANSLATION_AUTOSTART='false'
 .\.venv-cycle2\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8007

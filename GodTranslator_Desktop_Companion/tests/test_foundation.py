@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 import zipfile
@@ -10,17 +11,28 @@ from unittest.mock import patch
 from pathlib import Path
 
 import desktop_companion
+from desktop_companion.acquisition import (
+    AcquisitionError,
+    AcquisitionRequest,
+    ApifyProvider,
+    BrowserProvider,
+    FirecrawlProvider,
+    ProviderPolicy,
+    SourceAcquisitionProfile,
+    choose_provider,
+)
 from desktop_companion.jobs import JobManager
 from desktop_companion.models import WebsiteConnectionProfile
 from desktop_companion.models import default_website_url, normalize_website_base_url
 from desktop_companion.adapters import adapter_descriptors, adapter_names
+from desktop_companion.adapters.cloud import CloudChapterAdapter, retry_delay_seconds
 from desktop_companion.packs import build_auto_packs, build_pack, validate_pack
 from desktop_companion.packs import chapter_number_from_file
 from desktop_companion.paths import app_paths
 from desktop_companion.recovery import load_recovery_request
 from desktop_companion.storage import CompanionStore, read_json
 from desktop_companion.sync import SyncManager
-from desktop_companion.ui_app import NAV_ITEMS
+from desktop_companion.ui_app import NAV_ITEMS, provider_value
 from desktop_companion.website_api import WebsiteClient
 
 
@@ -115,6 +127,96 @@ class FailOnceDownloaderAdapter(FixtureDownloaderAdapter):
         return {"success": success, "failed": failed, "skipped": skipped}
 
 
+class FakeJsonClient:
+    def __init__(self, payload):
+        self.payload = payload
+        self.calls = []
+        self.get_payloads = []
+        self.delete_calls = []
+
+    def post_json(self, url, headers, payload, timeout):
+        self.calls.append({"url": url, "headers": headers, "payload": payload, "timeout": timeout})
+        return self.payload
+
+    def get_json(self, url, headers, timeout):
+        self.calls.append({"url": url, "headers": headers, "method": "GET", "timeout": timeout})
+        if self.get_payloads:
+            return self.get_payloads.pop(0)
+        return {}
+
+    def delete_json(self, url, headers, timeout):
+        self.delete_calls.append({"url": url, "headers": headers, "timeout": timeout})
+        return {"success": True}
+
+
+class FakeFirecrawlAdapter(FixtureDownloaderAdapter):
+    name = "firecrawl"
+    display_name = "Firecrawl"
+    supports_http = False
+    supports_playwright = False
+
+    def download(self, options, stop_event, log, progress):
+        output_dir = Path(options["output_dir"])
+        output_dir.mkdir(parents=True, exist_ok=True)
+        success = 0
+        log("Provider selected: firecrawl")
+        for index, chapter in enumerate(options["chapters"], start=1):
+            body = f"Chapter {chapter}\n\nFirecrawl acquired text"
+            (output_dir / f"{chapter:04d}.txt").write_text(body, encoding="utf-8")
+            success += 1
+            log(f"Saved Chapter {chapter}: {chapter:04d}.txt via firecrawl")
+            progress(index, len(options["chapters"]), success, 0, 0, f"Chapter {chapter}")
+        return {"success": success, "failed": 0, "skipped": 0}
+
+
+class RetryableThenSuccessProvider:
+    name = "firecrawl"
+
+    def __init__(self):
+        self.calls = 0
+
+    def fetch_page(self, request, cancel=None):
+        self.calls += 1
+        if self.calls == 1:
+            raise AcquisitionError("timeout", "temporary timeout", provider=self.name)
+        return type(
+            "Page",
+            (),
+            {
+                "title": "Chapter 1",
+                "content": "Recovered provider chapter body with enough words for validation after retry.",
+                "provider": self.name,
+            },
+        )()
+
+
+class PermanentFailureProvider:
+    name = "firecrawl"
+
+    def __init__(self):
+        self.calls = 0
+
+    def fetch_page(self, request, cancel=None):
+        self.calls += 1
+        raise AcquisitionError("authentication_failed", "bad key", provider=self.name, retryable=False)
+
+
+class RetryableCloudAdapter(CloudChapterAdapter):
+    name = "retryable_cloud"
+    provider_instance = RetryableThenSuccessProvider()
+
+    def provider(self):
+        return self.provider_instance
+
+
+class PermanentFailureCloudAdapter(CloudChapterAdapter):
+    name = "permanent_failure_cloud"
+    provider_instance = PermanentFailureProvider()
+
+    def provider(self):
+        return self.provider_instance
+
+
 def wait_for_job(store: CompanionStore, job_id: str, statuses: set[str]) -> None:
     deadline = time.time() + 5
     while time.time() < deadline:
@@ -129,6 +231,12 @@ def wait_for_job(store: CompanionStore, job_id: str, statuses: set[str]) -> None
 class DesktopCompanionFoundationTests(unittest.TestCase):
     def test_application_import(self) -> None:
         self.assertEqual(desktop_companion.APP_NAME, "GodTranslator Desktop Companion")
+
+    def test_direct_http_provider_option_is_real_adapter(self) -> None:
+        self.assertIn("direct_http", adapter_names())
+        direct = next(item for item in adapter_descriptors() if item.name == "direct_http")
+        self.assertEqual(direct.status, "active")
+        self.assertEqual(provider_value("Direct"), "direct_http")
 
     def test_recovery_request_parsing(self) -> None:
         request = load_recovery_request(FIXTURES / "recovery_request.json")
@@ -151,6 +259,244 @@ class DesktopCompanionFoundationTests(unittest.TestCase):
             self.assertEqual(store.job(job.id).downloaded_chapters, [1, 2, 3])
             payload = read_json(paths.jobs_file, {})
             self.assertEqual(payload["jobs"][0]["id"], job.id)
+            self.assertEqual(payload["jobs"][0]["acquisition_provider"], "auto")
+
+    def test_firecrawl_provider_normalizes_scrape_response(self) -> None:
+        client = FakeJsonClient({
+            "data": {
+                "markdown": "# Chapter 7\n\n" + ("Acquired chapter text with enough body for validation. " * 3),
+                "metadata": {"title": "Chapter 7", "sourceURL": "https://example.invalid/c7"},
+                "links": ["https://example.invalid/c8"],
+            }
+        })
+        page = FirecrawlProvider(api_key="test", client=client).fetch_page(AcquisitionRequest("https://example.invalid/c7", 7))
+        self.assertEqual(page.provider, "firecrawl")
+        self.assertEqual(page.title, "Chapter 7")
+        self.assertIn("Acquired chapter text", page.content)
+        self.assertEqual(client.calls[0]["headers"]["Authorization"], "Bearer test")
+
+    def test_firecrawl_requires_server_side_key(self) -> None:
+        with self.assertRaises(AcquisitionError) as ctx:
+            FirecrawlProvider(api_key="").fetch_page(AcquisitionRequest("https://example.invalid/c1", 1))
+        self.assertEqual(ctx.exception.category, "configuration_missing")
+
+    def test_firecrawl_map_discovers_scoped_chapters_without_crawling_whole_domain(self) -> None:
+        client = FakeJsonClient({
+            "success": True,
+            "links": [
+                {"url": "https://fiction.example/novel/chapter-1", "title": "Chapter 1"},
+                {"url": "https://fiction.example/novel/chapter-2", "title": "Chapter 2"},
+                {"url": "https://fiction.example/blog/unrelated", "title": "Blog"},
+                {"url": "https://other.example/novel/chapter-3", "title": "Chapter 3"},
+            ],
+        })
+        request = AcquisitionRequest(
+            "https://fiction.example/novel/",
+            max_pages=10,
+            allowed_domains=["fiction.example"],
+            path_prefixes=["/novel/"],
+        )
+        chapters = FirecrawlProvider(api_key="test", client=client).discover_chapters(request)
+        self.assertEqual([item.chapter_number for item in chapters], [1.0, 2.0])
+        self.assertTrue(client.calls[0]["url"].endswith("/v2/map"))
+        self.assertEqual(client.calls[0]["payload"]["limit"], 10)
+
+    def test_firecrawl_bounded_crawl_requires_scope_limits(self) -> None:
+        with self.assertRaises(AcquisitionError) as ctx:
+            FirecrawlProvider(api_key="test", client=FakeJsonClient({"id": "crawl-1"})).bounded_crawl(
+                AcquisitionRequest("https://fiction.example/novel/", max_pages=10)
+            )
+        self.assertEqual(ctx.exception.category, "blocked_or_restricted")
+
+    def test_firecrawl_bounded_crawl_normalizes_only_scoped_pages(self) -> None:
+        client = FakeJsonClient({"id": "crawl-1"})
+        client.get_payloads = [{
+            "status": "completed",
+            "data": [
+                {"markdown": "Chapter 1\n\n" + ("First body with enough chapter words for validation. " * 3), "metadata": {"title": "Chapter 1", "sourceURL": "https://fiction.example/novel/chapter-1"}},
+                {"markdown": "Chapter 2\n\n" + ("Second body with enough chapter words for validation. " * 3), "metadata": {"title": "Chapter 2", "sourceURL": "https://fiction.example/novel/chapter-2"}},
+                {"markdown": "Chapter 3\n\n" + ("Wrong scope with enough chapter words for validation. " * 3), "metadata": {"title": "Chapter 3", "sourceURL": "https://fiction.example/blog/chapter-3"}},
+            ],
+        }]
+        request = AcquisitionRequest(
+            "https://fiction.example/novel/",
+            max_pages=10,
+            allowed_domains=["fiction.example"],
+            path_prefixes=["/novel/"],
+        )
+        chapters = FirecrawlProvider(api_key="test", client=client).bounded_crawl(request, poll_interval=0, max_polls=1)
+        self.assertEqual([item.chapter_number for item in chapters], [1.0, 2.0])
+        self.assertEqual(chapters[0].provider, "firecrawl")
+        self.assertTrue(client.calls[0]["url"].endswith("/v2/crawl"))
+        self.assertEqual(client.calls[0]["payload"]["includePaths"], ["/novel/"])
+        self.assertFalse(client.calls[0]["payload"]["allowExternalLinks"])
+        self.assertTrue(client.calls[1]["url"].endswith("/v2/crawl/crawl-1"))
+
+    def test_firecrawl_bounded_crawl_cancels_remote_job(self) -> None:
+        client = FakeJsonClient({"id": "crawl-1"})
+        cancel = threading.Event()
+        cancel.set()
+        request = AcquisitionRequest(
+            "https://fiction.example/novel/",
+            max_pages=5,
+            allowed_domains=["fiction.example"],
+            path_prefixes=["/novel/"],
+        )
+        with self.assertRaises(AcquisitionError) as ctx:
+            FirecrawlProvider(api_key="test", client=client).bounded_crawl(request, cancel=cancel, poll_interval=0, max_polls=1)
+        self.assertEqual(ctx.exception.category, "canceled")
+        self.assertEqual(len(client.delete_calls), 1)
+        self.assertTrue(client.delete_calls[0]["url"].endswith("/v2/crawl/crawl-1"))
+
+    def test_provider_scope_blocks_private_network_targets(self) -> None:
+        with self.assertRaises(AcquisitionError) as ctx:
+            FirecrawlProvider(api_key="test", client=FakeJsonClient({})).fetch_page(AcquisitionRequest("http://127.0.0.1:8000/admin"))
+        self.assertEqual(ctx.exception.category, "blocked_or_restricted")
+
+    def test_apify_provider_requires_allowlisted_actor_and_normalizes_dataset(self) -> None:
+        client = FakeJsonClient({"data": {"id": "run-1", "defaultDatasetId": "dataset-1"}})
+        client.get_payloads = [
+            {"data": {"id": "run-1", "status": "SUCCEEDED", "defaultDatasetId": "dataset-1", "usage": {"totalUsd": 0.01}}},
+            [{"title": "Chapter 9", "text": "Apify acquired text with enough chapter body for validation.", "url": "https://example.invalid/c9"}],
+        ]
+        with patch.dict(os.environ, {"APIFY_ALLOWED_ACTORS": "owner/chapter-reader"}):
+            page = ApifyProvider(api_token="test", actor_id="owner/chapter-reader", client=client).fetch_page(AcquisitionRequest("https://example.invalid/c9", 9))
+        self.assertEqual(page.provider, "apify")
+        self.assertEqual(page.title, "Chapter 9")
+        self.assertIn("Apify acquired text", page.content)
+        self.assertIn("owner~chapter-reader", client.calls[0]["url"])
+        self.assertTrue(client.calls[1]["url"].endswith("/actor-runs/run-1"))
+        self.assertTrue(client.calls[2]["url"].endswith("/datasets/dataset-1/items?limit=1"))
+
+    def test_apify_provider_aborts_running_actor_on_cancel(self) -> None:
+        cancel = threading.Event()
+
+        class CancelAfterStartClient(FakeJsonClient):
+            def post_json(self, url, headers, payload, timeout):
+                result = super().post_json(url, headers, payload, timeout)
+                if url.endswith("/actors/owner~chapter-reader/runs"):
+                    cancel.set()
+                return result
+
+        client = CancelAfterStartClient({"data": {"id": "run-1", "defaultDatasetId": "dataset-1"}})
+        with patch.dict(os.environ, {"APIFY_ALLOWED_ACTORS": "owner/chapter-reader"}):
+            with self.assertRaises(AcquisitionError) as ctx:
+                ApifyProvider(api_token="test", actor_id="owner/chapter-reader", client=client).fetch_page(AcquisitionRequest("https://example.invalid/c9", 9), cancel=cancel)
+        self.assertEqual(ctx.exception.category, "canceled")
+        self.assertTrue(client.calls[-1]["url"].endswith("/actor-runs/run-1/abort"))
+
+    def test_apify_rejects_unapproved_actor(self) -> None:
+        with patch.dict(os.environ, {"APIFY_ALLOWED_ACTORS": "owner/approved"}):
+            with self.assertRaises(AcquisitionError) as ctx:
+                ApifyProvider(api_token="test", actor_id="owner/not-approved").fetch_page(AcquisitionRequest("https://example.invalid", 1))
+        self.assertEqual(ctx.exception.category, "unsupported_source")
+
+    def test_missing_playwright_browser_reports_setup_and_closes(self) -> None:
+        from desktop_companion.legacy.novelfire_downloader.browser_engine import BrowserEngine
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"PLAYWRIGHT_BROWSERS_PATH": folder}):
+            engine = BrowserEngine(Path(folder) / "profile")
+            with self.assertRaisesRegex(RuntimeError, "SETUP_ONCE"):
+                engine.page()
+            self.assertIsNone(engine._playwright)
+            self.assertIsNone(engine._context)
+
+    def test_browser_provider_is_declared_as_real_local_provider(self) -> None:
+        provider = BrowserProvider()
+        self.assertTrue(provider.capabilities.requires_local_browser)
+        self.assertTrue(provider.capabilities.supports_js_rendering)
+        with self.assertRaises(AcquisitionError) as ctx:
+            provider.fetch_page(AcquisitionRequest("https://example.invalid/chapter-1", 1))
+        self.assertEqual(ctx.exception.provider, "browser")
+        self.assertIn("source adapter browser mode", str(ctx.exception))
+        with self.assertRaises(AcquisitionError) as ctx:
+            provider.discover_chapters(AcquisitionRequest("https://example.invalid/chapter-1", 1))
+        self.assertEqual(ctx.exception.provider, "browser")
+
+    def test_auto_provider_policy_prefers_free_local_paths(self) -> None:
+        policy = ProviderPolicy(allow_cloud_providers=False, prefer_free_local=True)
+        decision = choose_provider("novelfire", "auto", browser_mode=True, policy=policy)
+        self.assertEqual(decision.provider, "browser")
+        self.assertIn("source-specific", decision.reason)
+        decision = choose_provider("generic", "auto", browser_mode=False, policy=policy)
+        self.assertEqual(decision.provider, "direct_http")
+
+    def test_auto_provider_honors_source_profile_without_spending_cloud_by_default(self) -> None:
+        profile = SourceAcquisitionProfile(preferred_provider="firecrawl", requires_js=True)
+        blocked = choose_provider("generic", "auto", browser_mode=True, policy=ProviderPolicy(allow_cloud_providers=False), profile=profile)
+        self.assertEqual(blocked.provider, "browser")
+        allowed = choose_provider("generic", "auto", browser_mode=True, policy=ProviderPolicy(allow_cloud_providers=True, allow_firecrawl_auto=True), profile=profile)
+        self.assertEqual(allowed.provider, "firecrawl")
+
+    def test_cloud_provider_metadata_persists_through_job_manager(self) -> None:
+        with tempfile.TemporaryDirectory() as temp, patch.dict("desktop_companion.jobs.ADAPTERS", {"firecrawl": FakeFirecrawlAdapter}):
+            paths = app_paths(Path(temp))
+            store = CompanionStore(paths)
+            manager = JobManager(store, paths)
+            job = manager.create_job("Cloud Novel", "https://example.invalid/{chapter}", [1], source_adapter="firecrawl", acquisition_provider="firecrawl")
+            manager.start(job.id)
+            wait_for_job(store, job.id, {"failed"})
+            self.assertIn("Cloud acquisition is disabled", store.job(job.id).errors["job"])
+            self.assertFalse(list(Path(job.output_dir).glob("*.txt")))
+            store.save_settings({"allow_cloud_providers": True})
+            manager.retry_failed(job.id)
+            wait_for_job(store, job.id, {"completed"})
+            saved = store.job(job.id)
+            self.assertEqual(saved.resolved_provider, "firecrawl")
+            self.assertEqual(saved.downloaded_chapters, [1])
+            self.assertTrue((Path(saved.output_dir) / "0001.txt").exists())
+            self.assertEqual(saved.provider_attempts[1]["status"], "started")
+            self.assertTrue(saved.provider_attempts[1]["capabilities"]["requires_external_credit"])
+            self.assertEqual(saved.provider_attempts[-1]["status"], "completed")
+            self.assertEqual(saved.provider_attempts[-1]["result"]["success"], 1)
+
+    def test_cloud_adapter_retries_retryable_failures_only(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            RetryableCloudAdapter.provider_instance = RetryableThenSuccessProvider()
+            output = Path(temp)
+            logs: list[str] = []
+            result = RetryableCloudAdapter().download(
+                {
+                    "novel_url": "https://example.invalid/chapter-{chapter}",
+                    "chapter_url_template": "https://example.invalid/chapter-{chapter}",
+                    "chapters": [1],
+                    "output_dir": output,
+                    "delay": 0,
+                    "retry_count": 2,
+                    "skip_existing": False,
+                },
+                threading.Event(),
+                logs.append,
+                lambda *args: None,
+            )
+            self.assertEqual(result, {"success": 1, "failed": 0, "skipped": 0})
+            self.assertIn("Retry Chapter 1: timeout", "\n".join(logs))
+            self.assertEqual(RetryableCloudAdapter.provider_instance.calls, 2)
+
+    def test_cloud_adapter_does_not_retry_permanent_provider_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            PermanentFailureCloudAdapter.provider_instance = PermanentFailureProvider()
+            logs: list[str] = []
+            result = PermanentFailureCloudAdapter().download(
+                {
+                    "novel_url": "https://example.invalid/chapter-{chapter}",
+                    "chapter_url_template": "https://example.invalid/chapter-{chapter}",
+                    "chapters": [1],
+                    "output_dir": Path(temp),
+                    "delay": 0,
+                    "retry_count": 2,
+                    "skip_existing": False,
+                },
+                threading.Event(),
+                logs.append,
+                lambda *args: None,
+            )
+            self.assertEqual(result, {"success": 0, "failed": 1, "skipped": 0})
+            self.assertNotIn("Retry Chapter 1", "\n".join(logs))
+            self.assertEqual(PermanentFailureCloudAdapter.provider_instance.calls, 1)
+
+    def test_retry_delay_prefers_retry_after_header(self) -> None:
+        exc = AcquisitionError("rate_limited", "rate limited", provider="firecrawl", retry_after_seconds=12)
+        self.assertEqual(retry_delay_seconds(exc, attempt=3, base_delay=2), 12)
 
     def test_resume_retry_restart_dispatch_real_executor_and_remove_keeps_output(self) -> None:
         with tempfile.TemporaryDirectory() as temp, patch.dict("desktop_companion.jobs.ADAPTERS", {"fixture": SlowFixtureDownloaderAdapter}):
@@ -180,6 +526,8 @@ class DesktopCompanionFoundationTests(unittest.TestCase):
             self.assertEqual(saved.worker_state, "Failed")
             self.assertIn("adapter setup failed", saved.errors["job"])
             self.assertIn("Job failed: adapter setup failed", "\n".join(saved.live_log))
+            self.assertEqual(saved.provider_attempts[-1]["status"], "failed")
+            self.assertEqual(saved.provider_attempts[-1]["fallback_decision"], "no fallback during adapter setup")
 
     def test_download_manager_persists_real_adapter_events_and_output_layout(self) -> None:
         with tempfile.TemporaryDirectory() as temp, patch.dict("desktop_companion.jobs.ADAPTERS", {"fixture": FixtureDownloaderAdapter}):
@@ -270,7 +618,9 @@ class DesktopCompanionFoundationTests(unittest.TestCase):
             self.assertTrue(completed.packs_built)
 
             sync = SyncManager(store)
-            sync.client = lambda: FakeWebsite()  # type: ignore[method-assign]
+            fake = FakeWebsite()
+            fake.base_url = sync.profile().base_url
+            sync.client = lambda: fake  # type: ignore[method-assign]
             upload = sync.queue_upload(Path(completed.packs_built[-1]), completed.novel_id, "original")
             previewed = sync.preview_upload(upload.id)
             self.assertEqual(previewed.preview["new"], 3)
@@ -298,6 +648,7 @@ class DesktopCompanionFoundationTests(unittest.TestCase):
             self.assertEqual(updated.downloaded_chapters, [4, 5])
 
             update_upload = sync.queue_upload(Path(updated.packs_built[-1]), updated.novel_id, "original")
+            sync.preview_upload(update_upload.id)
             sync.execute_upload(update_upload.id)
             self.assertEqual(sorted(imported[(completed.novel_id, "original")]), [1, 2, 3, 4, 5])
 

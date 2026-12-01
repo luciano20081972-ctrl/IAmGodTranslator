@@ -8,7 +8,9 @@
   <meta name="color-scheme" content="dark light">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/static/icons/dark-hour-icon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/static/styles.css?v=11.6.2-v11.6.1-mobile-home-20260831">
+  <!-- build:styles -->
+  <link rel="stylesheet" href="/static/styles.css?v=11.6.2-28d9000edd3f523586fd0ee71890d772da86b623b9a8f82d521ef077b1ad0a63" integrity="sha256-KNkADt0/UjWG/Q7nGJDXctqGtiO5qPgtUh7wd7GtCmM=">
+  <!-- end:styles -->
 </head>
 <body>
   <div class="shell">
@@ -37,6 +39,8 @@
     <aside id="activityBanner" class="activity-banner" hidden></aside>
     <aside id="notificationCenter" class="notification-center" hidden></aside>
 
+    <nav id="mobileBottomNav" class="mobile-bottom-nav" aria-label="Mobile primary navigation"></nav>
+
     <main id="app" class="app-main" aria-live="polite">
       <section class="startup-reader-shell" aria-label="Opening reader">
         <p class="eyebrow">Continue Reading</p>
@@ -45,8 +49,6 @@
         <a class="button primary" href="#/library">Open Library</a>
       </section>
     </main>
-
-    <nav id="mobileBottomNav" class="mobile-bottom-nav" aria-label="Mobile primary navigation"></nav>
 
     <dialog id="commandDialog" class="command-dialog">
       <form method="dialog">
@@ -62,8 +64,10 @@
   <script id="appBrandConfig" type="application/json">
     {"name":"IAmGodTranslator","shortName":"IAGT","subtitle":"Dark Hour Reader","tagline":"Read, import, and translate novels","mark":"book-portal","browserTitle":"IAmGodTranslator","accessibleLogoLabel":"IAmGodTranslator home"}
   </script>
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-  <script src="/static/vendor/minisearch/minisearch-7.2.0.min.js?v=7.2.0"></script>
-  <script src="/static/app.js?v=11.6.2-v11.6.1-mobile-home-20260831"></script>
+  <!-- build:scripts -->
+  <script src="/static/vendor/supabase/supabase-2.119.2.js" integrity="sha256-iBavBNmRXbuhiC1vhPC0AtxAJoBjpj2cZtJPUvNxwmM="></script>
+  <script src="/static/vendor/minisearch/minisearch-7.2.0.min.js?v=7.2.0" integrity="sha256-igW0J4XbRI8sGeJKaiEHIEyCVWX+T5WqabeWUrryboI="></script>
+  <script src="/static/app.js?v=11.6.2-e05a5b0e165a660755436876432559d425171ad0e0cdc9e875df4a4cb8a43abb" integrity="sha256-4FpbDhZaZgdVQ2h2QyVZ1CUXGtDgzcnodd9KTLikOrs="></script>
+  <!-- end:scripts -->
 </body>
 </html>
