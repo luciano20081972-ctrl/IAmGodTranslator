@@ -42,8 +42,10 @@ def normalize_website_base_url(value: str) -> str:
     if not parsed.scheme and parsed.path:
         raw_host = raw.split("/", 1)[0].rsplit("@", 1)[-1]
         candidate_host = raw_host.rsplit(":", 1)[0].strip("[]").lower().rstrip(".")
-        is_bare_local = candidate_host in {"localhost", "127.0.0.1", "::1"} or candidate_host.endswith(".local")
+        is_bare_local = candidate_host in {"localhost", "127.0.0.1", "::1"}
         parsed = urlsplit(f"{'http' if is_bare_local else 'https'}://{raw}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Website URL must not include credentials.")
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"}:
         raise ValueError("Website URL must use http or https.")
@@ -53,7 +55,7 @@ def normalize_website_base_url(value: str) -> str:
     is_local = host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".local")
     if scheme == "http" and not is_local:
         raise ValueError("Use HTTPS for non-local website URLs.")
-    netloc = host
+    netloc = f"[{host}]" if ":" in host else host
     if parsed.port:
         netloc = f"{netloc}:{parsed.port}"
     return urlunsplit((scheme, netloc, "", "", ""))
@@ -74,6 +76,9 @@ class DownloadJob:
     source_url: str
     output_dir: str
     chapters: list[int]
+    acquisition_provider: str = "auto"
+    resolved_provider: str = ""
+    provider_attempts: list[dict[str, Any]] = field(default_factory=list)
     novel_root_dir: str = ""
     website_url: str = ""
     novel_id: str = ""
@@ -114,7 +119,7 @@ class DownloadJob:
 
     @property
     def remaining(self) -> int:
-        finished = len(set(self.downloaded_chapters)) + self.skipped
+        finished = self.completed + self.skipped
         return max(0, len(self.chapters) - finished)
 
     @property
@@ -154,6 +159,9 @@ class DownloadJob:
             source_url=str(payload.get("source_url") or ""),
             output_dir=str(payload.get("output_dir") or ""),
             chapters=[int(chapter) for chapter in payload.get("chapters", [])],
+            acquisition_provider=str(payload.get("acquisition_provider") or "auto"),
+            resolved_provider=str(payload.get("resolved_provider") or ""),
+            provider_attempts=[dict(item) for item in payload.get("provider_attempts", []) if isinstance(item, dict)],
             novel_root_dir=str(payload.get("novel_root_dir") or ""),
             website_url=str(payload.get("website_url") or ""),
             novel_id=str(payload.get("novel_id") or ""),
@@ -264,7 +272,7 @@ class UploadJob:
 class WebsiteConnectionProfile:
     name: str = "Production"
     base_url: str = field(default_factory=default_website_url)
-    auth_token: str = ""
+    auth_token: str = field(default="", repr=False)
     last_health: str = "Not tested"
     last_sync_at: str = ""
     website_version: str = ""

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from typing import Any
 
@@ -46,7 +47,7 @@ def route_requests(page: Any, base_url: str, route: str, expected_text: str = ""
 
 def run(base_url: str) -> dict[str, Any]:
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True)
+        browser = playwright.chromium.launch(headless=True, executable_path=os.getenv("GT_VERIFY_CHROMIUM"))
         context = browser.new_context(viewport={"width": 390, "height": 844}, is_mobile=True)
         page = context.new_page()
         page.goto(f"{base_url.rstrip('/')}/#/home", wait_until="networkidle")
