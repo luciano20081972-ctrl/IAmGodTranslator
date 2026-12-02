@@ -4091,6 +4091,20 @@ function restoreReaderLayout() {
   }
 }
 
+function restoreReaderViewport() {
+  const position = activeReaderPosition;
+  if (!readerPositionIsActive(position)) return;
+  cancelAnimationFrame(position.viewportFrame);
+  // A resize can expose interim text geometry before the next layout.
+  // Keep the saved locator until the resized page has had a frame to settle.
+  position.viewportFrame = requestAnimationFrame(() => {
+    position.viewportFrame = requestAnimationFrame(() => {
+      position.viewportFrame = 0;
+      if (readerPositionIsActive(position)) restoreReaderLayout();
+    });
+  });
+}
+
 function saveActiveReaderPosition(position = activeReaderPosition) {
   if (!position || position !== activeReaderPosition) return;
   clearTimeout(position.timer);
@@ -4112,14 +4126,14 @@ function bindReaderProgress(novelId, chapterNumber, source, payload) {
     novelId, chapterNumber, source, payload, article, contentHash: payload.content_hash,
     route: window.location.hash, namespace: readerCacheNamespace(), userId: state.account?.user_id,
     paragraphs: [...article.querySelectorAll("[data-paragraph-index]")],
-    dirty: false, movement: 0, timer: null,
+    dirty: false, movement: 0, timer: null, viewportFrame: 0,
   };
   activeReaderPosition = position;
   restoreReaderScroll(position);
   readerScrollHandler = () => {
     if (!readerPositionIsActive(position) || position.scrollY === window.scrollY ||
         document.querySelector("#readerTextSearch")?.value || !position.paragraphs.length) return;
-    if (position.width !== window.innerWidth || position.height !== window.innerHeight) return;
+    if (position.viewportFrame || position.width !== window.innerWidth || position.height !== window.innerHeight) return;
     if (source === "reference" && !canViewReference()) return;
     position.scrollY = window.scrollY;
     const percent = readerScrollPercent();
@@ -5288,7 +5302,7 @@ function titleCase(value) {
   return String(value || "").replace(/-/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
 }
 
-window.addEventListener("resize", restoreReaderLayout);
+window.addEventListener("resize", restoreReaderViewport);
 window.addEventListener("hashchange", () => {
   saveScrollPosition();
   saveActiveReaderPosition();
