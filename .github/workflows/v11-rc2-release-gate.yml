@@ -127,8 +127,14 @@ jobs:
       - name: Secret scan
         shell: bash
         run: |
-          ! grep -RInE 'sk-[A-Za-z0-9_-]{20,}|OPENAI_API_KEY[[:space:]]*=[^[:space:]]+|DATABASE_URL[[:space:]]*=[^[:space:]]+|SUPABASE_SERVICE_ROLE_KEY[[:space:]]*=[^[:space:]]+|Authorization:[[:space:]]*Bearer[[:space:]]+[A-Za-z0-9._-]+|BEGIN ((RSA|OPENSSH)( PRIVATE)?|PRIVATE) KEY' \
-            --exclude-dir=.git --exclude-dir=__pycache__ --exclude='*.pyc' --exclude='GodTranslator_v*.zip' .
+          status=0
+          grep -RIlE 'sk-[A-Za-z0-9_-]{20,}|OPENAI_API_KEY[[:space:]]*=[^[:space:]]+|DATABASE_URL[[:space:]]*=[^[:space:]]+|SUPABASE_SERVICE_ROLE_KEY[[:space:]]*=[^[:space:]]+|Authorization:[[:space:]]*Bearer[[:space:]]+[A-Za-z0-9._-]+|BEGIN ((RSA|OPENSSH)( PRIVATE)?|PRIVATE) KEY' \
+            --exclude-dir=.git --exclude-dir=__pycache__ --exclude='*.pyc' --exclude='GodTranslator_v*.zip' . || status=$?
+          case "$status" in
+            0) echo 'Secret scan found a match in a listed file.' >&2; exit 1 ;;
+            1) exit 0 ;;
+            *) echo "Secret scan failed (exit $status)." >&2; exit "$status" ;;
+          esac
 
       - name: Artifact scan
         shell: bash
