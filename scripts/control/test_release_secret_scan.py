@@ -1,5 +1,6 @@
 """Exercise the release workflow's actual secret scan with synthetic inputs."""
 
+import os
 import subprocess
 import unittest
 from pathlib import Path
@@ -33,13 +34,26 @@ class ReleaseSecretScanTests(unittest.TestCase):
                 text=True,
                 timeout=10,
             )
-        # Report locations only so a failed check cannot surface credential text.
-        locations = [line.split(":", 2)[:2] for line in result.stdout.splitlines()]
-        self.assertFalse(result.stderr, "The scanner reported an execution error")
-        return result.returncode, locations
+        return result.returncode, result.stdout.splitlines(), result.stderr
 
     def test_local_sqlite_example_passes(self):
-        self.assertEqual(self.scan_runtime_doc(self.runtime_example), (0, []))
+        self.assertEqual(self.scan_runtime_doc(self.runtime_example), (0, [], ""))
+
+    def test_scanner_execution_error_blocks_the_release(self):
+        with TemporaryDirectory() as directory:
+            grep = Path(directory) / "grep"
+            grep.write_text("#!/bin/sh\nexit 2\n", encoding="utf-8")
+            grep.chmod(0o700)
+            result = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", self.command],
+                cwd=directory,
+                env={**os.environ, "PATH": os.pathsep.join((directory, os.defpath))},
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Secret scan failed (exit 2)", result.stderr)
 
     def test_synthetic_credentials_fail_even_in_the_same_document(self):
         key = "synthetic_fixture_1234567890"
@@ -61,12 +75,14 @@ class ReleaseSecretScanTests(unittest.TestCase):
             "previous OpenSSH match": "BEGIN " + "OPENSSH KEY",
         }
         prefix = self.runtime_example.rstrip() + "\n\n"
-        finding = [f"./{RUNTIME_DOC.as_posix()}", str(prefix.count("\n") + 1)]
+        finding = f"./{RUNTIME_DOC.as_posix()}"
         for label, fixture in fixtures.items():
             with self.subTest(credential=label):
-                status, locations = self.scan_runtime_doc(prefix + fixture + "\n")
+                status, locations, diagnostic = self.scan_runtime_doc(prefix + fixture + "\n")
                 self.assertEqual(status, 1)
-                self.assertIn(finding, locations)
+                self.assertEqual(locations, [finding], "Only the matched path should be printed")
+                self.assertIn("Secret scan found a match", diagnostic)
+                self.assertTrue(fixture not in diagnostic, "Matched contents must stay out of CI output")
 
 
 if __name__ == "__main__":

@@ -50,6 +50,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.head_ref == 'codex/iagt-final-integration-03' && github.event.pull_request.head.sha || github.sha }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -121,16 +123,36 @@ jobs:
           DATABASE_URL: postgresql://postgres@127.0.0.1:5432/godtranslator_rc2
         run: python IAmGodTranslator_Render_Deploy/tools/qa_v11_rc2_postgres_auth.py
 
-      - name: Secret scan regression tests
-        run: python -B scripts/control/test_release_secret_scan.py -v
+      - name: Release scan regression tests
+        run: python -B -m unittest discover -s scripts/control -p 'test_release_*_scan.py' -v
 
       - name: Secret scan
         shell: bash
         run: |
-          ! grep -RInE 'sk-[A-Za-z0-9_-]{20,}|OPENAI_API_KEY[[:space:]]*=[^[:space:]]+|DATABASE_URL[[:space:]]*=[^[:space:]]+|SUPABASE_SERVICE_ROLE_KEY[[:space:]]*=[^[:space:]]+|Authorization:[[:space:]]*Bearer[[:space:]]+[A-Za-z0-9._-]+|BEGIN ((RSA|OPENSSH)( PRIVATE)?|PRIVATE) KEY' \
-            --exclude-dir=.git --exclude-dir=__pycache__ --exclude='*.pyc' --exclude='GodTranslator_v*.zip' .
+          status=0
+          grep -RIlE 'sk-[A-Za-z0-9_-]{20,}|OPENAI_API_KEY[[:space:]]*=[^[:space:]]+|DATABASE_URL[[:space:]]*=[^[:space:]]+|SUPABASE_SERVICE_ROLE_KEY[[:space:]]*=[^[:space:]]+|Authorization:[[:space:]]*Bearer[[:space:]]+[A-Za-z0-9._-]+|BEGIN ((RSA|OPENSSH)( PRIVATE)?|PRIVATE) KEY' \
+            --exclude-dir=.git --exclude-dir=__pycache__ --exclude='*.pyc' --exclude='GodTranslator_v*.zip' . || status=$?
+          case "$status" in
+            0) echo 'Secret scan found a match in a listed file.' >&2; exit 1 ;;
+            1) exit 0 ;;
+            *) echo "Secret scan failed (exit $status)." >&2; exit "$status" ;;
+          esac
 
       - name: Artifact scan
         shell: bash
         run: |
-          ! git ls-files | grep -E '(^|/)(__pycache__|venv|\.venv|logs|cookies|browser_profiles|qa_screenshots_v10_2)(/|$)|\.pyc$|\.env$|\.sqlite$|\.db$|GodTranslator_v.*\.zip$'
+          set -o pipefail
+          if git ls-files -z | grep -zE '(^|/)(__pycache__|venv|\.venv|logs|cookies|browser_profiles|qa_screenshots_v10_2)(/|$)|\.pyc$|\.env$|\.sqlite$|\.db$|GodTranslator_v.*\.zip$' >/dev/null; then
+            echo 'Artifact scan found a prohibited tracked path.' >&2
+            exit 1
+          else
+            statuses=("${PIPESTATUS[@]}")
+          fi
+          if (( statuses[1] > 1 )); then
+            echo "Artifact scan failed (exit ${statuses[1]})." >&2
+            exit "${statuses[1]}"
+          fi
+          if (( statuses[0] != 0 )); then
+            echo "Artifact enumeration failed (exit ${statuses[0]})." >&2
+            exit "${statuses[0]}"
+          fi

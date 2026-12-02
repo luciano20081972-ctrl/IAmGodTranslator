@@ -160,6 +160,17 @@ def verify_login_races(sync, base, alternate):
         assert sync.profile().last_auth != "Administrator authenticated"
 
 
+def verify_missing_admin_bindings(main, base, folder):
+    with patch.dict(os.environ, {"ADMIN_PASSWORD": "", "ADMIN_SESSION_SECRET": ""}), \
+         patch.object(main, "ADMIN_PASSWORD_SECRET_FILE", str(folder / "absent-password")), \
+         patch.object(main, "ADMIN_SESSION_SECRET_FILE", str(folder / "absent-signing-key")):
+        client = WebsiteClient(base)
+        assert client.desktop_health()["ok"]
+        expect_error(lambda: client.login_admin(PASSWORD), "HTTP 503", 503)
+        expect_error(client.desktop_auth_check, "HTTP 401", 401)
+        assert main.session_signature(int(time.time())) is None, "Missing inputs must disable session signing"
+
+
 def run():
     report = {}
     with tempfile.TemporaryDirectory(prefix="iagt-desktop-auth-") as temp:
@@ -168,6 +179,8 @@ def run():
         store = CompanionStore(paths)
         sync = SyncManager(store)
         with fixture(folder) as (main, base, alternate, calls):
+            verify_missing_admin_bindings(main, base, folder)
+            calls["login"] = 0
             sync.save_profile(base)
             assert sync.test_connection()["ok"] and sync.profile().last_auth == "Sign in required"
             expect_error(sync.sync_status, "HTTP 401", 401)
@@ -280,6 +293,7 @@ def run():
                     content = path.read_text(encoding="utf-8")
                     assert all(secret not in content for secret in (PASSWORD, cookie_value, bearer, "synthetic-rejected"))
             report.update(tls_password_login="PASS", wrong_and_missing_password="PASS", authenticated_sync="PASS",
+                          missing_admin_bindings_fail_closed="PASS",
                           verified_tls="PASS", cookie_preview_execute_and_reader="PASS", explicit_import_confirmation="PASS",
                           expired_and_denied="PASS", logout="PASS", hostname_change_and_races="PASS",
                           redirects="PASS", memory_only_and_bearer_compatibility="PASS", saved_uploads="PASS",

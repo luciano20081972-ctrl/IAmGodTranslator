@@ -364,6 +364,8 @@ def admin_login(request: Request, response: Response, payload: dict[str, Any] = 
     if not hmac.compare_digest(password, expected):
         raise HTTPException(status_code=401, detail="invalid_admin_password")
     token = sign_session(int(time.time()))
+    if token is None:
+        raise HTTPException(status_code=503, detail="admin_password_not_configured")
     response.set_cookie(
         SESSION_COOKIE,
         token,
@@ -561,16 +563,18 @@ def is_admin_request(request: Request) -> bool:
     return bool(user and user.role == "admin")
 
 
-def sign_session(timestamp: int) -> str:
-    return f"{timestamp}.{session_signature(timestamp)}"
+def sign_session(timestamp: int) -> str | None:
+    signature = session_signature(timestamp)
+    return f"{timestamp}.{signature}" if signature is not None else None
 
 
-def session_signature(timestamp: int) -> str:
+def session_signature(timestamp: int) -> str | None:
     secret = (
         runtime_secret("ADMIN_SESSION_SECRET", ADMIN_SESSION_SECRET_FILE)
         or runtime_secret("ADMIN_PASSWORD", ADMIN_PASSWORD_SECRET_FILE)
-        or "development-only"
     )
+    if not secret:
+        return None
     return hmac.new(secret.encode("utf-8"), str(timestamp).encode("utf-8"), hashlib.sha256).hexdigest()
 
 
@@ -708,7 +712,8 @@ def valid_admin_cookie(request: Request) -> bool:
         return False
     if time.time() - timestamp > SESSION_TTL_SECONDS:
         return False
-    return hmac.compare_digest(signature, session_signature(timestamp))
+    expected = session_signature(timestamp)
+    return expected is not None and signature.isascii() and hmac.compare_digest(signature, expected)
 
 
 def role_for_email(email: str | None) -> str:
