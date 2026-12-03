@@ -1471,7 +1471,7 @@ async function openNovelDetail(novelId) {
           </div>
         </div>
       </section>
-      <nav class="section-tabs" aria-label="Novel sections"><a class="active" aria-current="page" href="#/novel/${encodeURIComponent(novel.id)}">Overview</a><a href="${escapeAttr(chapterHref)}">Chapters</a>${canTranslate() ? `<a href="#/translate/${encodeURIComponent(novel.id)}">Translation</a>` : ""}${state.admin ? `<a href="#/admin/novels">Admin Tools</a>` : ""}</nav>
+      <nav class="section-tabs" aria-label="Novel sections"><a class="active" aria-current="page" href="#/novel/${encodeURIComponent(novel.id)}">Overview</a><a href="${escapeAttr(chapterHref)}">Chapters</a>${canTranslate() ? `<a href="#/translate/${encodeURIComponent(novel.id)}">Translation</a><a href="#/translate/${encodeURIComponent(novel.id)}?retranslate=1">Retranslate</a>` : ""}${state.admin ? `<a href="#/admin/novels">Admin Tools</a>` : ""}</nav>
       ${renderNovelDashboardControls(novel)}
       ${renderNovelInventoryNotice(novel)}
       <section class="split-panels">
@@ -2460,17 +2460,25 @@ async function openTranslate(novelId, params = new URLSearchParams()) {
     await refreshSession();
     await loadNovels();
     if (!canTranslate()) return renderAdminGate("Translate");
-    const [jobs, modelRegistry, coveragePreview] = await Promise.all([
+    const [jobs, modelRegistry, coveragePreview, guidance] = await Promise.all([
       api(`/api/translation/jobs?novel_id=${encodeURIComponent(novelId)}`),
       api("/api/models"),
       state.admin ? api(`/api/admin/novels/${encodeURIComponent(novelId)}/english-coverage/preview`).catch(() => null) : Promise.resolve(null),
+      api(`/api/translation/novels/${encodeURIComponent(novelId)}/guidance`),
     ]);
     const novel = state.novels.find((item) => item.id === novelId) || {};
     const models = modelRegistry.models || [];
     const draft = translateDraft(novelId);
     const englishReady = Number(novel.english_count ?? novel.ai_count ?? 0);
     const translationOptional = englishReady > 0 && Number(novel.remaining_count || 0) === 0;
-    const form = params.get("chapter") ? {...draft, selection_mode: "specific", chapters: params.get("chapter"), all_untranslated: false} : draft;
+    const form = {...guidance, ...draft};
+    if (params.has("retranslate")) {
+      Object.assign(form, {only_untranslated: false, selection_mode: "specific", all_untranslated: false});
+    }
+    if (params.get("chapter")) {
+      Object.assign(form, {selection_mode: "specific", chapters: params.get("chapter"), all_untranslated: false});
+    }
+    const selectedModel = form.model || novel.model || "gpt-4o-mini";
     const mode = form.translation_mode || "simple";
     const selectionMode = form.selection_mode || (form.all_untranslated ? "all-untranslated" : "next-untranslated");
     const speedPreset = form.speed_preset || (mode === "economy" ? "economy" : "balanced");
@@ -2483,7 +2491,7 @@ async function openTranslate(novelId, params = new URLSearchParams()) {
       <section class="translate-hero">
         <div>
           <p class="eyebrow">Translation Workspace</p>
-          <h1>Translate</h1>
+          <h1>${params.has("retranslate") ? "Retranslate" : "Translate"}</h1>
           <p>${translationOptional ? "Translation is not required because a readable English edition already exists. You can still create an alternative edition or retranslate selected chapters." : "Plan controlled translation jobs from Original text, with Reference as optional guidance when available."}</p>
         </div>
         <div class="translate-hero-summary">
@@ -2496,15 +2504,15 @@ async function openTranslate(novelId, params = new URLSearchParams()) {
           </div>
         </div>
       </section>
-      ${translationOptional ? `<section class="panel"><h2>Translation Not Required</h2><p class="muted">English edition already exists for this novel. Use this workspace only when you want to retranslate selected chapters, create an alternative edition, or replace the active edition.</p></section>` : ""}
+      ${translationOptional ? `<section class="panel"><h2>Translation Not Required</h2><p class="muted">English edition already exists for this novel. Use this workspace only when you want to retranslate selected chapters, create an alternative edition, then ask an administrator to activate one after review.</p></section>` : ""}
       ${renderEnglishCoveragePanel(coveragePreview)}
       <section class="draft-bar"><span id="draftStatus">${draft.saved_at ? `Draft saved ${timeAgo(draft.saved_at)}` : "No saved draft"}</span><div class="actions"><button id="restoreTranslateDraft" type="button" ${draft.saved_at ? "" : "disabled"}>Restore Draft</button><button id="discardTranslateDraft" type="button" ${draft.saved_at ? "" : "disabled"}>Discard Draft</button></div></section>
       <section class="translate-workspace">
         <div class="translate-steps" id="translateForm">
-          <section class="workspace-panel form-grid"><div class="wide"><h2>1. Mode & Chapters</h2><p class="muted">Simple mode keeps the required choices visible and leaves performance controls hidden.</p></div><label>Mode<select id="translationMode"><option value="simple" ${mode === "simple" ? "selected" : ""}>Simple</option><option value="fast" ${mode === "fast" ? "selected" : ""}>Fast</option><option value="advanced" ${mode === "advanced" ? "selected" : ""}>Advanced</option><option value="economy" ${mode === "economy" ? "selected" : ""}>Economy / Overnight</option></select></label><label>Novel<select id="translateNovel">${state.novels.map((n) => `<option value="${n.id}" ${n.id === novelId ? "selected" : ""}>${escapeHtml(n.title)}</option>`).join("")}</select></label><label>What to translate<select id="selectionMode"><option value="next-untranslated" ${selectionMode === "next-untranslated" ? "selected" : ""}>Next untranslated chapters</option><option value="specific" ${selectionMode === "specific" ? "selected" : ""}>Specific chapters</option><option value="all-untranslated" ${selectionMode === "all-untranslated" ? "selected" : ""}>All untranslated chapters</option></select></label><label id="nextCountLabel">Count<select id="nextCount"><option value="25" ${nextCountMode === "25" ? "selected" : ""}>25</option><option value="50" ${nextCountMode === "50" ? "selected" : ""}>50</option><option value="100" ${nextCountMode === "100" ? "selected" : ""}>100</option><option value="200" ${nextCountMode === "200" ? "selected" : ""}>200</option><option value="500" ${nextCountMode === "500" ? "selected" : ""}>500</option><option value="1000" ${nextCountMode === "1000" ? "selected" : ""}>1000</option><option value="all" ${nextCountMode === "all" ? "selected" : ""}>All</option><option value="custom" ${nextCountMode === "custom" ? "selected" : ""}>Custom</option></select></label><label id="customNextCountLabel">Custom count<input id="customNextCount" type="number" min="1" step="1" value="${escapeAttr(customNextCount)}"><span class="field-error" id="customCountError"></span></label><label id="chapterInputLabel">Chapters<input id="translateChapters" value="${escapeAttr(form.chapters || "")}" placeholder="1-50,75,100-125"><span class="field-error" id="chapterError"></span></label><p class="muted wide" id="chapterPreview">Choose what to translate.</p></section>
-          <section class="workspace-panel form-grid"><div class="wide"><h2>2. Translation Profile</h2><p class="muted">Optional style and glossary notes shape the job without changing source data.</p></div><label>Profile<select id="profile"><option ${form.profile === "Default literary translation" ? "selected" : ""}>Default literary translation</option><option ${form.profile === "Reference-guided polish" ? "selected" : ""}>Reference-guided polish</option></select></label><label class="wide">Style guide<textarea id="styleGuide" rows="3">${escapeHtml(form.style_guide || "")}</textarea></label><label class="wide">Glossary notes<textarea id="glossary" rows="3">${escapeHtml(form.glossary || "")}</textarea></label></section>
-          <section class="workspace-panel form-grid"><div class="wide"><h2>3. Speed & Model</h2><p class="muted">Each preset maps to concrete worker, retry, and timeout settings while the scheduler keeps global limits bounded.</p></div><label>Speed preset<select id="speedPreset"><option value="careful" ${speedPreset === "careful" ? "selected" : ""}>Careful - lowest pressure</option><option value="balanced" ${speedPreset === "balanced" ? "selected" : ""}>Balanced - recommended</option><option value="fast" ${speedPreset === "fast" ? "selected" : ""}>Fast - higher parallel processing</option><option value="maximum-safe" ${speedPreset === "maximum-safe" ? "selected" : ""}>Maximum Safe - highest safe throughput</option><option value="economy" ${speedPreset === "economy" ? "selected" : ""}>Economy - lowest background pressure</option><option value="overnight" ${speedPreset === "overnight" ? "selected" : ""}>Overnight - unattended low pressure</option><option value="custom" ${speedPreset === "custom" ? "selected" : ""}>Custom - use advanced controls</option></select></label><label>Model<select id="model">${models.map((model) => `<option value="${escapeAttr(model.id)}" ${model.id === (form.model || novel.model || "gpt-4o-mini") ? "selected" : ""}>${escapeHtml(model.display_name)} - ${escapeHtml(model.pricing?.note || "Pricing not configured")}</option>`).join("")}</select></label><label class="inline-check"><input id="autoOptimizeSpeed" type="checkbox" ${speedPreset === "custom" ? "disabled" : ""} ${form.auto_optimize_speed === false || speedPreset === "custom" ? "" : "checked"}> Auto Optimize Speed</label><p class="muted wide" id="speedDescription">Speed is being optimized automatically.</p></section>
-          <section class="workspace-panel form-grid"><div class="wide"><h2>4. Budget & Safety</h2><p class="muted">Budget caps are optional; launch stays locked until this form has a current estimate.</p></div><label>Max total budget<input id="maxTotalBudget" type="number" step="0.01" value="${escapeAttr(form.max_total_budget ?? "")}"><span class="field-error" id="budgetError"></span></label><label>Max cost per chapter<input id="maxPerChapterBudget" type="number" step="0.001" value="${escapeAttr(form.max_per_chapter_budget ?? "")}"></label><label class="inline-check"><input id="useReference" type="checkbox" ${form.use_reference === false ? "" : "checked"}> Use Reference when available</label><label class="inline-check"><input id="onlyUntranslated" type="checkbox" ${form.only_untranslated === false ? "" : "checked"}> Only untranslated</label><div class="advanced-settings wide"><h3>Advanced Performance</h3><div class="form-grid"><label>Retry limit<input id="retryCount" type="number" min="0" max="5" value="${escapeAttr(form.retry_count ?? 2)}"></label><label>Queue depth<input id="batchSize" type="number" min="1" max="5000" value="${escapeAttr(form.batch_size ?? 25)}"></label><label>Maximum workers<select id="translationConcurrency"><option value="" ${form.concurrency ? "" : "selected"}>Auto</option><option value="1" ${Number(form.concurrency) === 1 ? "selected" : ""}>1 worker</option><option value="2" ${Number(form.concurrency) === 2 ? "selected" : ""}>2 workers</option><option value="3" ${Number(form.concurrency) === 3 ? "selected" : ""}>3 workers</option><option value="4" ${Number(form.concurrency) === 4 ? "selected" : ""}>4 workers</option><option value="6" ${Number(form.concurrency) === 6 ? "selected" : ""}>6 workers</option><option value="8" ${Number(form.concurrency) === 8 ? "selected" : ""}>8 workers</option></select></label><label>Priority<select id="jobPriority"><option value="normal" ${form.priority === "high" ? "" : "selected"}>Normal</option><option value="high" ${form.priority === "high" ? "selected" : ""}>High</option></select></label><label class="inline-check"><input id="stopOnBudget" type="checkbox" ${form.stop_on_budget === false ? "" : "checked"}> Stop on budget</label></div></div></section>
+          <section class="workspace-panel form-grid"><div class="wide"><h2>1. Mode & Chapters</h2><p class="muted">Simple mode keeps the required choices visible and leaves performance controls hidden.</p></div><label>Mode<select id="translationMode"><option value="simple" ${mode === "simple" ? "selected" : ""}>Simple</option><option value="fast" ${mode === "fast" ? "selected" : ""}>Fast</option><option value="advanced" ${mode === "advanced" ? "selected" : ""}>Advanced</option><option value="economy" ${mode === "economy" ? "selected" : ""}>Economy / Overnight</option></select></label><label>Novel<select id="translateNovel">${state.novels.map((n) => `<option value="${n.id}" ${n.id === novelId ? "selected" : ""}>${escapeHtml(n.title)}</option>`).join("")}</select></label><label>What to translate<select id="selectionMode"><option value="next-untranslated" ${selectionMode === "next-untranslated" ? "selected" : ""}>Next untranslated chapters</option><option value="specific" ${selectionMode === "specific" ? "selected" : ""}>Specific chapters</option><option value="all-untranslated" ${selectionMode === "all-untranslated" ? "selected" : ""}>All untranslated chapters</option><option value="entire-novel" ${selectionMode === "entire-novel" ? "selected" : ""}>Entire novel (review editions)</option></select></label><label id="nextCountLabel">Count<select id="nextCount"><option value="25" ${nextCountMode === "25" ? "selected" : ""}>25</option><option value="50" ${nextCountMode === "50" ? "selected" : ""}>50</option><option value="100" ${nextCountMode === "100" ? "selected" : ""}>100</option><option value="200" ${nextCountMode === "200" ? "selected" : ""}>200</option><option value="500" ${nextCountMode === "500" ? "selected" : ""}>500</option><option value="1000" ${nextCountMode === "1000" ? "selected" : ""}>1000</option><option value="all" ${nextCountMode === "all" ? "selected" : ""}>All</option><option value="custom" ${nextCountMode === "custom" ? "selected" : ""}>Custom</option></select></label><label id="customNextCountLabel">Custom count<input id="customNextCount" type="number" min="1" step="1" value="${escapeAttr(customNextCount)}"><span class="field-error" id="customCountError"></span></label><label id="chapterInputLabel">Chapters<input id="translateChapters" value="${escapeAttr(form.chapters || "")}" placeholder="1-50,75,100-125"><span class="field-error" id="chapterError"></span></label><p class="muted wide" id="chapterPreview">Choose what to translate.</p></section>
+          <section class="workspace-panel form-grid"><div class="wide"><h2>2. Translation Profile</h2><p class="muted">Use one source term = approved translation per line. Prefix always-include entries with !. Put compact entity notes and preferred dialogue style in the guide.</p></div><label>Profile<select id="profile"><option ${form.profile === "Default literary translation" ? "selected" : ""}>Default literary translation</option><option ${form.profile === "Reference-guided polish" ? "selected" : ""}>Reference-guided polish</option></select></label><label class="wide">Style guide<textarea id="styleGuide" rows="3" maxlength="4000">${escapeHtml(form.style_guide || "")}</textarea></label><label class="wide">Glossary notes<textarea id="glossary" rows="4" maxlength="32000">${escapeHtml(form.glossary || "")}</textarea></label><div class="wide actions"><button id="saveNovelGuidance" type="button">Save novel guidance</button><span id="guidanceStatus" role="status">Saved glossary ${escapeHtml(guidance.glossary_version.slice(0, 12))}</span></div></section>
+          <section class="workspace-panel form-grid"><div class="wide"><h2>3. Speed & Model</h2><p class="muted">Each preset maps to concrete worker, retry, and timeout settings while the scheduler keeps global limits bounded.</p></div><label>Speed preset<select id="speedPreset"><option value="careful" ${speedPreset === "careful" ? "selected" : ""}>Careful - lowest pressure</option><option value="balanced" ${speedPreset === "balanced" ? "selected" : ""}>Balanced - recommended</option><option value="fast" ${speedPreset === "fast" ? "selected" : ""}>Fast - higher parallel processing</option><option value="maximum-safe" ${speedPreset === "maximum-safe" ? "selected" : ""}>Maximum Safe - highest safe throughput</option><option value="economy" ${speedPreset === "economy" ? "selected" : ""}>Economy - lowest background pressure</option><option value="overnight" ${speedPreset === "overnight" ? "selected" : ""}>Overnight - unattended low pressure</option><option value="custom" ${speedPreset === "custom" ? "selected" : ""}>Custom - use advanced controls</option></select></label><label>Model<select id="model">${models.some((model) => model.id === selectedModel) ? "" : `<option value="" selected>Choose a supported model (${escapeHtml(selectedModel)} unavailable)</option>`}${models.map((model) => `<option value="${escapeAttr(model.id)}" ${model.id === selectedModel ? "selected" : ""} ${model.enabled ? "" : "disabled"}>${escapeHtml(model.display_name)} - ${escapeHtml(model.pricing?.note || "Pricing not configured")}</option>`).join("")}</select></label><label class="inline-check"><input id="autoOptimizeSpeed" type="checkbox" ${speedPreset === "custom" ? "disabled" : ""} ${form.auto_optimize_speed === false || speedPreset === "custom" ? "" : "checked"}> Auto Optimize Speed</label><p class="muted wide" id="speedDescription">Speed is being optimized automatically.</p></section>
+          <section class="workspace-panel form-grid"><div class="wide"><h2>4. Budget & Safety</h2><p class="muted">Budget caps are optional; launch stays locked until this form has a current estimate.</p></div><label>Max total budget<input id="maxTotalBudget" type="number" step="0.01" value="${escapeAttr(form.max_total_budget ?? "")}"><span class="field-error" id="budgetError"></span></label><label>Max cost per chapter<input id="maxPerChapterBudget" type="number" step="0.001" value="${escapeAttr(form.max_per_chapter_budget ?? "")}"></label><label class="inline-check"><input id="useReference" type="checkbox" ${form.use_reference === false ? "" : "checked"}> Use Reference when available</label><label class="inline-check"><input id="onlyUntranslated" type="checkbox" ${form.only_untranslated === false ? "" : "checked"}> Only untranslated</label><p class="wide muted">Retranslation saves new review editions. Existing English stays active until an administrator approves a replacement.</p><div class="advanced-settings wide"><h3>Advanced Performance</h3><div class="form-grid"><label>Retry limit<input id="retryCount" type="number" min="0" max="5" value="${escapeAttr(form.retry_count ?? 2)}"></label><label>Queue depth<input id="batchSize" type="number" min="1" max="5000" value="${escapeAttr(form.batch_size ?? 25)}"></label><label>Maximum workers<select id="translationConcurrency"><option value="" ${form.concurrency ? "" : "selected"}>Auto</option><option value="1" ${Number(form.concurrency) === 1 ? "selected" : ""}>1 worker</option><option value="2" ${Number(form.concurrency) === 2 ? "selected" : ""}>2 workers</option><option value="3" ${Number(form.concurrency) === 3 ? "selected" : ""}>3 workers</option><option value="4" ${Number(form.concurrency) === 4 ? "selected" : ""}>4 workers</option><option value="6" ${Number(form.concurrency) === 6 ? "selected" : ""}>6 workers</option><option value="8" ${Number(form.concurrency) === 8 ? "selected" : ""}>8 workers</option></select></label><label>Priority<select id="jobPriority"><option value="normal" ${form.priority === "high" ? "" : "selected"}>Normal</option><option value="high" ${form.priority === "high" ? "selected" : ""}>High</option></select></label></div></div></section>
         </div>
         <aside class="estimate-panel"><h2>5. Estimate</h2><section id="estimateResult"><p class="muted">Run an estimate before creating a job. Estimates are approximate.</p></section><p class="muted" id="launchReason">Run an estimate before Launch Job is available.</p><div class="actions"><button id="estimateBtn" class="primary">Estimate</button><button id="createJobBtn" disabled>Launch Job</button></div></aside>
       </section>
@@ -2517,6 +2525,22 @@ async function openTranslate(novelId, params = new URLSearchParams()) {
     document.querySelector("#translationMode").addEventListener("change", toggleTranslationMode);
     document.querySelector("#speedPreset").addEventListener("change", toggleTranslationMode);
     document.querySelector("#autoOptimizeSpeed").addEventListener("change", updateSpeedDescription);
+    document.querySelector("#saveNovelGuidance").addEventListener("click", async (event) => {
+      const button = event.currentTarget;
+      const status = document.querySelector("#guidanceStatus");
+      button.disabled = true;
+      try {
+        const {glossary, style_guide} = translatePayload();
+        const saved = await api(`/api/translation/novels/${encodeURIComponent(novelId)}/guidance`, {
+          method: "PUT", headers: {"Content-Type": "application/json"}, body: JSON.stringify({glossary, style_guide}),
+        });
+        status.textContent = `Saved glossary ${saved.glossary_version.slice(0, 12)}`;
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        button.disabled = false;
+      }
+    });
     document.querySelector("#estimateBtn").addEventListener("click", estimateTranslation);
     document.querySelector("#createJobBtn").addEventListener("click", createTranslationJob);
     document.querySelector("#applyReferenceCoverage")?.addEventListener("click", () => applyReferenceCoverage(novelId));
@@ -2626,15 +2650,15 @@ function translatePayload() {
     custom_next_count: customNextCount,
     chapters: document.querySelector("#translateChapters").value,
     all_untranslated: selectionMode === "all-untranslated" || (selectionMode === "next-untranslated" && nextCountMode === "all"),
-    model: document.querySelector("#model").value || "gpt-4o-mini",
+    model: document.querySelector("#model").value,
     max_total_budget: numberOrNull("#maxTotalBudget"),
     max_per_chapter_budget: numberOrNull("#maxPerChapterBudget"),
     retry_count: numberOrNull("#retryCount"),
     batch_size: useAdvancedControls ? numberOrNull("#batchSize") : null,
     concurrency: useAdvancedControls ? numberOrNull("#translationConcurrency") : null,
-    stop_on_budget: document.querySelector("#stopOnBudget").checked,
+    stop_on_budget: true,
     use_reference: document.querySelector("#useReference").checked,
-    only_untranslated: document.querySelector("#onlyUntranslated").checked,
+    only_untranslated: selectionMode !== "entire-novel" && document.querySelector("#onlyUntranslated").checked,
     priority: document.querySelector("#jobPriority")?.value || "normal",
     profile: document.querySelector("#profile")?.value || "Default literary translation",
     style_guide: document.querySelector("#styleGuide").value,
@@ -2652,6 +2676,13 @@ function renderChapterPreview() {
   if (chapterLabel) chapterLabel.hidden = mode !== "specific";
   if (nextLabel) nextLabel.hidden = mode !== "next-untranslated";
   if (customLabel) customLabel.hidden = mode !== "next-untranslated" || document.querySelector("#nextCount")?.value !== "custom";
+  const onlyUntranslated = document.querySelector("#onlyUntranslated");
+  onlyUntranslated.disabled = mode === "entire-novel";
+  if (mode === "entire-novel") {
+    target.textContent = "Every chapter with Original text is selected. The translated editions stay in review until explicitly activated.";
+    validateTranslateForm();
+    return;
+  }
   if (mode === "all-untranslated") {
     target.textContent = "Preview: all eligible untranslated chapters will be selected from the database when the job is created. Chapters without Original text and existing English editions are skipped unless retranslation is selected.";
     return;
@@ -2679,7 +2710,7 @@ function parseChapterInputDetailed(value) {
   String(value || "").split(",").map((item) => item.trim()).filter(Boolean).forEach((part) => {
     if (/^\d+\s*-\s*\d+$/.test(part)) {
       const [a, b] = part.split("-").map((item) => Number(item.trim()));
-      if (a <= 0 || b <= 0) {
+      if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || a <= 0 || b <= 0 || Math.abs(a - b) >= 10000) {
         invalidTokens.push(part);
       } else {
         for (let i = Math.min(a, b); i <= Math.max(a, b); i += 1) {
@@ -2736,7 +2767,16 @@ function updateSpeedDescription() {
 async function estimateTranslation(event) {
   event.preventDefault();
   if (!validateTranslateForm()) return toast("Fix the highlighted fields first.");
-  const estimate = await api("/api/translation/estimate", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(translatePayload())});
+  const target = document.querySelector("#estimateResult");
+  const body = JSON.stringify(translatePayload());
+  let estimate;
+  try {
+    estimate = await api("/api/translation/estimate", {method: "POST", headers: {"Content-Type": "application/json"}, body});
+  } catch (error) {
+    if (target.isConnected) target.textContent = error.message;
+    return;
+  }
+  if (!target.isConnected || body !== JSON.stringify(translatePayload())) return;
   state.lastEstimate = estimate;
   const missingOriginal = Number(estimate.missing_original_count ?? Math.max(0, Number(estimate.selected_count || 0) - Number(estimate.original_readable || 0)));
   const referenceMissing = Math.max(0, Number(estimate.selected_count || 0) - Number(estimate.reference_available || 0));
@@ -2755,7 +2795,7 @@ async function estimateTranslation(event) {
   const coverageNote = estimate.reference_fill_count && Number(estimate.eligible_count || 0) <= 0
     ? `<p class="muted">Translation is not required for the selected Reference-fill chapters. Use the Build English Coverage action above.</p>`
     : "";
-  document.querySelector("#estimateResult").innerHTML = `<div class="metric-grid">${metric("Selected", estimate.selected_count)}${metric("Existing English", estimate.existing_english_count ?? estimate.already_translated_count ?? 0)}${metric("Can fill from Reference", estimate.reference_fill_count || 0)}${metric("Needs AI translation", estimate.needs_ai_translation_count ?? estimate.eligible_count)}${metric("Blocked", estimate.blocked_missing_source_count || 0)}${metric("Eligible", estimate.eligible_count)}${metric("Missing Original", missingOriginal)}${metric("Invalid chapters", estimate.invalid_chapter_count || 0)}${metric("Duplicates removed", estimate.duplicates_removed || 0)}${metric("Reference available", estimate.reference_available || 0)}${metric("Reference missing", referenceMissing)}${metric("Speed mode", titleCase(estimate.speed_preset || "balanced"))}${metric("Expected workers", estimate.expected_workers || 1)}${metric("Approx time", durationEstimateText(estimate.duration_estimate))}${metric("Approx cost", `$${Number(estimate.estimated_cost || 0).toFixed(4)}`)}${metric("Budget margin", budgetMarginText(estimate))}${metric("Original tokens", tokens.original_tokens ?? estimate.approx_input_tokens ?? 0)}${metric("Reference tokens", tokens.reference_tokens ?? 0)}${metric("Rules/glossary", tokens.instruction_glossary_tokens ?? 0)}${metric("Output tokens", tokens.estimated_output_tokens ?? estimate.approx_output_tokens ?? 0)}</div>${coverageNote}${invalidSummary.length ? `<p class="field-error">Invalid selection entries: ${escapeHtml(invalidSummary.join(", "))}</p>` : ""}${largeWarning}${allConfirmation}<p class="muted">${escapeHtml(estimate.pricing_note)} ${estimate.auto_optimize_speed ? "Speed is being optimized automatically within the configured worker bounds." : ""}</p>`;
+  document.querySelector("#estimateResult").innerHTML = `<div class="metric-grid">${metric("Selected", estimate.selected_count)}${metric("Existing English", estimate.existing_english_count ?? estimate.already_translated_count ?? 0)}${metric("Can fill from Reference", estimate.reference_fill_count || 0)}${metric("Needs AI translation", estimate.needs_ai_translation_count ?? estimate.eligible_count)}${metric("Blocked", estimate.blocked_missing_source_count || 0)}${metric("Eligible", estimate.eligible_count)}${metric("Missing Original", missingOriginal)}${metric("Invalid chapters", estimate.invalid_chapter_count || 0)}${metric("Duplicates removed", estimate.duplicates_removed || 0)}${metric("Reference available", estimate.reference_available || 0)}${metric("Reference missing", referenceMissing)}${metric("Speed mode", titleCase(estimate.speed_preset || "balanced"))}${metric("Expected workers", estimate.expected_workers || 1)}${metric("Approx time", durationEstimateText(estimate.duration_estimate))}${metric("Approx cost", `$${Number(estimate.estimated_cost || 0).toFixed(4)}`)}${metric("Budget reservation", `$${Number(estimate.budget_reservation ?? estimate.estimated_cost ?? 0).toFixed(4)}`)}${metric("Largest chapter reservation", `$${Number(estimate.max_item_reservation || 0).toFixed(4)}`)}${metric("Glossary", estimate.glossary_version?.slice(0, 12) || "—")}${metric("Budget margin", budgetMarginText(estimate))}${metric("Original tokens", tokens.original_tokens ?? estimate.approx_input_tokens ?? 0)}${metric("Reference tokens", tokens.reference_tokens ?? 0)}${metric("Rules/glossary", tokens.instruction_glossary_tokens ?? 0)}${metric("Output tokens", tokens.estimated_output_tokens ?? estimate.approx_output_tokens ?? 0)}</div>${coverageNote}${invalidSummary.length ? `<p class="field-error">Invalid selection entries: ${escapeHtml(invalidSummary.join(", "))}</p>` : ""}${largeWarning}${allConfirmation}<p class="muted">${escapeHtml(estimate.pricing_note)} ${estimate.auto_optimize_speed ? "Speed is being optimized automatically within the configured worker bounds." : ""}</p>`;
   document.querySelector("#confirmAllUntranslated")?.addEventListener("change", validateTranslateForm);
   validateTranslateForm();
 }
@@ -2764,12 +2804,21 @@ async function createTranslationJob(event) {
   event.preventDefault();
   if (!validateTranslateForm()) return toast("Fix the highlighted fields first.");
   if (!state.lastEstimate) return toast("Run an estimate before creating a job.");
-  const created = await api("/api/translation/jobs", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(translatePayload())});
+  const button = event.currentTarget;
+  button.disabled = true;
+  let created;
+  try {
+    created = await api("/api/translation/jobs", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(translatePayload())});
+  } catch (error) {
+    toast(error.message);
+    validateTranslateForm();
+    return;
+  }
   localStorage.removeItem(translateDraftKey(created.job.novel_id));
   rememberRecent("jobs", {id: created.job.id, label: `Job ${created.job.id.slice(0, 8)}`, href: "#/jobs", at: new Date().toISOString()});
   toast(`Job ${created.job.id.slice(0, 8)} started.`);
   pushNotification("translation", "Translation job started", `${created.job.total_items || 0} chapter items queued.`, `#/jobs/${created.job.id}`);
-  window.location.hash = "#/jobs";
+  window.location.hash = `#/jobs/${created.job.id}`;
 }
 
 function renderJobsTable(jobs, focusedJobId = "") {
@@ -2835,6 +2884,7 @@ async function openJobCenter(focusedJobId = "") {
       ${state.admin ? `<section class="table-card"><h2>Import Jobs</h2><table><tbody>${(imports.jobs || []).map((job) => `<tr><td>${job.id.slice(0, 8)}</td><td>${escapeHtml(job.target_mode)}</td><td>${escapeHtml(job.status)}</td><td>${escapeHtml(job.updated_at)}</td></tr>`).join("") || `<tr><td>No import jobs.</td></tr>`}</tbody></table></section>` : ""}`;
     bindJobButtons();
     bindCopyLinks(app);
+    if (focused?.job) loadJobEditions(focused.job.id);
     document.querySelector("#refreshJobs")?.addEventListener("click", () => openJobCenter(focusedJobId));
     restoreScrollPosition();
   } catch (error) {
@@ -3915,7 +3965,65 @@ function renderJobDetail(job) {
   const items = job.items || [];
   const visible = items.slice(0, 12);
   const throughput = jobThroughput(job);
-  return `<section class="panel job-detail"><div class="actions"><h2>Job ${job.id.slice(0, 8)}</h2><button type="button" data-copy-link="#/jobs/${job.id}">Copy Link</button></div><div class="metric-grid">${metric("Status", job.status)}${metric("Completed", `${job.completed_items || 0}/${job.total_items || 0}`)}${metric("Active workers", job.activity?.active_workers || 0)}${metric("Speed", throughput.summary)}${metric("Remaining", throughput.remaining)}${metric("Updated", timeAgo(job.updated_at))}</div><details open><summary>Advanced worker details</summary><div class="job-items">${visible.map((item) => `<span class="job-item">${item.chapter_number} ${escapeHtml(item.status || "")}${item.worker_id ? ` - ${escapeHtml(item.worker_id.slice(0, 8))}` : ""}${item.failure_category ? ` - ${escapeHtml(item.failure_category)}` : ""}</span>`).join("") || `<p class="muted">No items.</p>`}</div></details></section>`;
+  return `<section class="panel job-detail"><div class="actions"><h2>Job ${job.id.slice(0, 8)}</h2><button type="button" data-copy-link="#/jobs/${job.id}">Copy Link</button></div><div class="metric-grid">${metric("Status", job.status)}${metric("Completed", `${job.completed_items || 0}/${job.total_items || 0}`)}${metric("Active workers", job.activity?.active_workers || 0)}${metric("Speed", throughput.summary)}${metric("Remaining", throughput.remaining)}${metric("Updated", timeAgo(job.updated_at))}</div><details open><summary>Advanced worker details</summary><div class="job-items">${visible.map((item) => `<span class="job-item">${item.chapter_number} ${escapeHtml(item.status || "")}${item.worker_id ? ` - ${escapeHtml(item.worker_id.slice(0, 8))}` : ""}${item.failure_category ? ` - ${escapeHtml(item.failure_category)}` : ""}</span>`).join("") || `<p class="muted">No items.</p>`}</div></details><section id="jobEditionReview" aria-label="Review new editions"><h2>Review new editions</h2><p role="status">Loading editions…</p></section></section>`;
+}
+
+async function loadJobEditions(jobId, offset = 0) {
+  const section = document.querySelector("#jobEditionReview");
+  const url = `/api/translation/jobs/${encodeURIComponent(jobId)}/editions`;
+  const heading = "<h2>Review new editions</h2>";
+  try {
+    const page = await api(`${url}?offset=${offset}&limit=100`);
+    if (!section.isConnected) return;
+    section.innerHTML = `${heading}<p class="muted">Select a chapter to compare it with the active edition.</p>
+      ${page.editions.length ? `<label>New edition<select id="jobEditionChapter">${page.editions.map((edition) => `<option value="${Number(edition.chapter_number)}">Chapter ${Number(edition.chapter_number)}${edition.is_default ? " (active)" : ""}</option>`).join("")}</select></label>
+      <button id="reviewJobEdition" type="button">Review chapter</button>` : "<p>No review editions available yet.</p>"}
+      ${offset ? '<button id="previousJobEditions" type="button">Previous 100</button>' : ""}
+      ${page.has_more ? '<button id="nextJobEditions" type="button">Next 100</button>' : ""}
+      <div id="jobEditionComparison" aria-live="polite"></div>`;
+    section.querySelector("#previousJobEditions")?.addEventListener("click", () => loadJobEditions(jobId, offset - 100));
+    section.querySelector("#nextJobEditions")?.addEventListener("click", () => loadJobEditions(jobId, offset + 100));
+    section.querySelector("#reviewJobEdition")?.addEventListener("click", async () => {
+      const chapter = Number(section.querySelector("#jobEditionChapter").value);
+      const comparison = section.querySelector("#jobEditionComparison");
+      comparison.textContent = "Loading chapter…";
+      try {
+        const edition = await api(`${url}/${chapter}`);
+        if (!comparison.isConnected || Number(section.querySelector("#jobEditionChapter").value) !== chapter) return;
+        comparison.innerHTML = `<h3>Chapter ${chapter} · ${escapeHtml(edition.metadata.model || page.model)}</h3>
+          <p>Glossary ${escapeHtml(edition.metadata.glossary_version?.slice(0, 12) || "unrecorded")} · guidance ${escapeHtml(edition.metadata.guidance_version?.slice(0, 12) || "unrecorded")}</p>
+          <details open><summary>New edition</summary><p class="edition-review-text">${escapeHtml(edition.text)}</p></details>
+          ${edition.active.ok ? `<details><summary>Current active edition</summary><p class="edition-review-text">${escapeHtml(edition.active.text)}</p></details>` : "<p>No English edition is active for this chapter.</p>"}
+          ${edition.is_default ? "<p>This edition is active.</p>" : state.admin ? '<button id="activateJobEdition" type="button">Activate new edition</button>' : "<p>An administrator can activate this edition after review.</p>"}`;
+        comparison.querySelector("#activateJobEdition")?.addEventListener("click", async (event) => {
+          if (!window.confirm(`Activate the new English edition for chapter ${chapter}? The previous edition will remain available.`)) return;
+          event.currentTarget.disabled = true;
+          try {
+            await api(`/api/admin/content/editions/${encodeURIComponent(page.novel_id)}/${chapter}/default`, {
+              method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({edition_key: edition.edition_key}),
+            });
+            invalidateCache("/api/novels");
+            toast(`Chapter ${chapter} edition activated.`);
+            loadJobEditions(jobId, offset);
+          } catch (error) {
+            event.target.disabled = false;
+            toast(error.message);
+          }
+        });
+      } catch (error) {
+        comparison.textContent = error.message;
+      }
+    });
+    section.querySelector("#jobEditionChapter")?.addEventListener("change", () => {
+      // Ignore a response from an older chapter selection and clear its activation action.
+      section.querySelector("#jobEditionComparison").replaceChildren();
+    });
+  } catch (error) {
+    section.innerHTML = heading;
+    const message = document.createElement("p");
+    message.textContent = error.message;
+    section.append(message);
+  }
 }
 
 async function fetchReaderChapter(novelId, chapterNumber, source, options = {}) {
@@ -4245,7 +4353,9 @@ function validateTranslateForm() {
   const invalidCustomCount = selectionMode === "next-untranslated" && nextCountMode === "custom" && (!customCount || customCount < 1 || customCount > maxEligible);
   const total = numberOrNull("#maxTotalBudget");
   const per = numberOrNull("#maxPerChapterBudget");
-  const invalidBudget = total !== null && per !== null && per > total;
+  const invalidBudget = (total !== null && total < 0) || (per !== null && per < 0);
+  const selectedModel = document.querySelector("#model")?.selectedOptions[0];
+  const invalidModel = !selectedModel?.value || selectedModel.disabled;
   const overBudget = estimateExceedsBudget(state.lastEstimate);
   const noEligible = state.lastEstimate && Number(state.lastEstimate.eligible_count || 0) <= 0;
   const needsAllConfirmation = state.lastEstimate && isAllTranslationSelection() && !document.querySelector("#confirmAllUntranslated")?.checked;
@@ -4255,12 +4365,14 @@ function validateTranslateForm() {
       ? `Enter a count from 1${maxEligible > 0 ? ` to ${maxEligible}` : ""}.`
       : "";
   }
-  budgetError.textContent = invalidBudget ? "Per-chapter budget cannot exceed total budget." : (overBudget ? "Estimated cost exceeds the configured budget." : "");
-  const valid = !invalidChapter && !invalidCustomCount && !invalidBudget;
+  budgetError.textContent = invalidBudget ? "Use nonnegative budget limits." : (overBudget ? "Estimated cost exceeds the configured budget." : "");
+  const valid = !invalidChapter && !invalidCustomCount && !invalidBudget && !invalidModel;
   if (estimateButton) estimateButton.disabled = !valid;
   if (createButton) createButton.disabled = !valid || !state.lastEstimate || overBudget || noEligible || needsAllConfirmation;
   if (launchReason) {
-    if (!valid) {
+    if (invalidModel) {
+      launchReason.textContent = "Choose a model with configured pricing.";
+    } else if (!valid) {
       launchReason.textContent = "Fix the highlighted fields before estimating or launching.";
     } else if (!state.lastEstimate) {
       launchReason.textContent = "Run an estimate before Launch Job is available.";
@@ -4347,8 +4459,8 @@ function durationEstimateText(estimate) {
 
 function budgetMarginText(estimate) {
   const limit = numberOrNull("#maxTotalBudget");
-  if (!limit) return "No cap";
-  const remaining = limit - Number(estimate.estimated_cost || 0);
+  if (limit === null) return "No cap";
+  const remaining = limit - Number(estimate.budget_reservation ?? estimate.estimated_cost ?? 0);
   return remaining >= 0 ? `$${remaining.toFixed(4)} left` : `$${Math.abs(remaining).toFixed(4)} over`;
 }
 
@@ -4357,13 +4469,14 @@ function estimateExceedsBudget(estimate) {
   const total = numberOrNull("#maxTotalBudget");
   const per = numberOrNull("#maxPerChapterBudget");
   const eligible = Math.max(1, Number(estimate.eligible_count || 0));
-  const cost = Number(estimate.estimated_cost || 0);
-  return (total !== null && cost > total) || (per !== null && cost / eligible > per);
+  const cost = Number(estimate.budget_reservation ?? estimate.estimated_cost ?? 0);
+  const largest = Number(estimate.max_item_reservation ?? cost / eligible);
+  return estimate.within_budget === false || (total !== null && cost > total) || (per !== null && largest > per);
 }
 
 function isAllTranslationSelection() {
   const selectionMode = document.querySelector("#selectionMode")?.value || "next-untranslated";
-  return selectionMode === "all-untranslated" || (selectionMode === "next-untranslated" && document.querySelector("#nextCount")?.value === "all");
+  return ["all-untranslated", "entire-novel"].includes(selectionMode) || (selectionMode === "next-untranslated" && document.querySelector("#nextCount")?.value === "all");
 }
 
 function currentNovelEligibleMax() {
@@ -5367,7 +5480,7 @@ async function bootstrapSessionState() {
   const current = window.location.hash || "#/home";
   const capabilitiesChanged = previousRole !== state.role || previousAdmin !== state.admin || previousUser !== state.account?.user_id;
   const accountRoute = ["#/settings/account", "#/account", "#/login", "#/signup", "#/forgot-password", "#/reset-password"].includes(current);
-  const capabilityRoute = /^#\/(home|library|settings|novels|admin)(?:$|[/?])/.test(current);
+  const capabilityRoute = /^#\/(home|library|settings|novels?|admin|jobs|translate)(?:$|[/?])/.test(current);
   if (accountRoute || (capabilitiesChanged && capabilityRoute)) route();
   else if (current.startsWith("#/reader/")) {
     const requested = current.split("/")[4]?.split("?")[0];

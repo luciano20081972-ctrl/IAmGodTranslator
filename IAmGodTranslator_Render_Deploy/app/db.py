@@ -16,6 +16,11 @@ from pathlib import Path
 from typing import Any, Iterator
 
 
+from app.translation_quality import (
+    PROPOSAL_PREFIX, build_prompt_payload, guidance_snapshot, model_pricing, request_limits, token_cost,
+)
+
+
 LOGGER = logging.getLogger(__name__)
 
 
@@ -921,6 +926,7 @@ class Database:
                 WHERE english_lookup.novel_id = {prefix}novel_id
                     AND english_lookup.chapter_number = {prefix}chapter_number
                     AND english_lookup.language = 'en'
+                    AND (english_lookup.is_default = 1 OR SUBSTR(english_lookup.edition_key, 1, {len(PROPOSAL_PREFIX)}) <> '{PROPOSAL_PREFIX}')
                     AND english_lookup.text IS NOT NULL
                     AND LENGTH(TRIM(english_lookup.text)) > 0
             )
@@ -936,6 +942,7 @@ class Database:
             WHERE default_english.novel_id = {prefix}novel_id
                 AND default_english.chapter_number = {prefix}chapter_number
                 AND default_english.language = 'en'
+                AND (default_english.is_default = 1 OR SUBSTR(default_english.edition_key, 1, {len(PROPOSAL_PREFIX)}) <> '{PROPOSAL_PREFIX}')
                 AND default_english.text IS NOT NULL
                 AND LENGTH(TRIM(default_english.text)) > 0
             ORDER BY default_english.is_default DESC,
@@ -1099,6 +1106,7 @@ class Database:
                     SELECT id
                     FROM {self.table('chapter_editions')}
                     WHERE novel_id = ? AND chapter_number = ? AND language = 'en'
+                        AND (is_default = 1 OR SUBSTR(edition_key, 1, {len(PROPOSAL_PREFIX)}) <> '{PROPOSAL_PREFIX}')
                         AND text IS NOT NULL AND LENGTH(TRIM(text)) > 0
                     LIMIT 1
                     """,
@@ -1398,6 +1406,7 @@ class Database:
                     SELECT edition_key, edition_type, source_label, text
                     FROM {self.table('chapter_editions')}
                     WHERE novel_id = ? AND chapter_number = ? AND language = 'en'
+                        AND (is_default = 1 OR SUBSTR(edition_key, 1, {len(PROPOSAL_PREFIX)}) <> '{PROPOSAL_PREFIX}')
                         AND text IS NOT NULL AND LENGTH(TRIM(text)) > 0
                     ORDER BY is_default DESC,
                         CASE LOWER(edition_type)
@@ -1662,7 +1671,7 @@ class Database:
             "skipped_existing_count": len(skipped),
         }
 
-    def translation_candidates(self, novel_id: str, chapters: list[int], only_untranslated: bool = True, require_original: bool = True) -> list[dict[str, Any]]:
+    def translation_candidates(self, novel_id: str, chapters: list[int], only_untranslated: bool = True, require_original: bool = True, *, include_text: bool = False) -> list[dict[str, Any]]:
         if not chapters:
             return []
         placeholders = ",".join("?" for _ in chapters)
@@ -1704,6 +1713,8 @@ class Database:
                 "eligible": eligible,
                 "skip_reason": reason,
             })
+            if include_text:
+                rows_out[-1].update(original_text=row["original_text"], reference_text=row["reference_text"])
         return rows_out
 
     def all_untranslated_chapters(self, novel_id: str, limit: int | None = 5000, only_untranslated: bool = True) -> list[int]:
@@ -1815,18 +1826,121 @@ class Database:
             "timeout_count": int(row["timeout_count"] or 0) if row else 0,
         }
 
+    def translation_guidance(self, novel_id: str) -> dict[str, str]:
+        profile_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"iagt:novel-guidance:{novel_id}"))
+        with self.connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT n.metadata_json, p.settings_json FROM {self.table('novels')} n
+                LEFT JOIN {self.table('translation_profiles')} p ON p.id = ?
+                WHERE n.id = ?
+                """,
+                (profile_id, novel_id),
+            ).fetchone()
+        if row is None:
+            raise LookupError("Novel not found.")
+        if row["settings_json"]:
+            profile = parse_json_object(row["settings_json"])
+            return guidance_snapshot(profile.get("glossary"), profile.get("style_guide"))
+        metadata = parse_json_object(row["metadata_json"])
+        return guidance_snapshot(metadata.get("glossary"), metadata.get("style_guide"))
+
+    def save_translation_guidance(self, novel_id: str, glossary: Any, style_guide: Any) -> dict[str, str]:
+        guidance = guidance_snapshot(glossary, style_guide)
+        profile_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"iagt:novel-guidance:{novel_id}"))
+        now = utc_now()
+        profile_id_type = "UUID" if self.config.backend == "postgres" else "TEXT"
+        with self.connect() as conn:
+            cursor = conn.execute(
+                f"""
+                INSERT INTO {self.table('translation_profiles')} (
+                    id, name, settings_json, is_shared, created_at, updated_at
+                )
+                SELECT CAST(? AS {profile_id_type}), ?, ?, 1, ?, ? FROM {self.table('novels')} WHERE id = ?
+                ON CONFLICT(id) DO UPDATE SET settings_json = excluded.settings_json, updated_at = excluded.updated_at
+                """,
+                (profile_id, f"Novel guidance: {novel_id}", json.dumps(guidance, ensure_ascii=False), now, now, novel_id),
+            )
+            if cursor.rowcount == 0:
+                raise LookupError("Novel not found.")
+        return guidance
+
+    def translation_job_editions(self, job_id: str, limit: int = 100, offset: int = 0) -> dict[str, Any]:
+        with self.connect() as conn:
+            job = conn.execute(
+                f"SELECT novel_id, model FROM {self.table('translation_jobs')} WHERE id = ?", (job_id,)
+            ).fetchone()
+            if job is None:
+                raise LookupError("Translation job not found.")
+            rows = conn.execute(
+                f"""
+                SELECT chapter_number, edition_key, is_default FROM {self.table('chapter_editions')}
+                WHERE novel_id = ? AND edition_key = ? ORDER BY chapter_number LIMIT ? OFFSET ?
+                """,
+                (job["novel_id"], PROPOSAL_PREFIX + str(job_id), limit + 1, offset),
+            ).fetchall()
+        return {"novel_id": job["novel_id"], "model": job["model"],
+                "editions": [dict(row) for row in rows[:limit]], "has_more": len(rows) > limit}
+
+    def translation_job_edition(self, job_id: str, chapter_number: int) -> dict[str, Any]:
+        with self.connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT e.novel_id, e.chapter_number, e.edition_key, e.text, e.is_default, e.metadata_json
+                FROM {self.table('chapter_editions')} e
+                JOIN {self.table('translation_jobs')} j ON e.novel_id = j.novel_id
+                WHERE j.id = ? AND e.chapter_number = ? AND e.edition_key = ?
+                """,
+                (job_id, chapter_number, PROPOSAL_PREFIX + str(job_id)),
+            ).fetchone()
+        if row is None:
+            raise LookupError("Translation edition not found.")
+        edition = dict(row)
+        edition["metadata"] = parse_json_object(edition.pop("metadata_json"))
+        edition["active"] = self.chapter_text(edition["novel_id"], chapter_number, "english")
+        return edition
+
     def estimate_translation(self, novel_id: str, chapters: list[int], settings: dict[str, Any]) -> dict[str, Any]:
         settings = normalized_translation_settings(settings)
+        profile = self.translation_guidance(novel_id)
+        guidance = guidance_snapshot(settings.get("glossary", profile["glossary"]), settings.get("style_guide", profile["style_guide"]))
+        settings.update(guidance)
         rows = self.translation_candidates(
             novel_id,
             chapters,
             only_untranslated=bool(settings.get("only_untranslated", True)),
             require_original=True,
+            include_text=True,
         )
         use_reference = bool(settings.get("use_reference", True))
         model = settings.get("model") or (self.novel(novel_id) or {}).get("model") or "gpt-4o-mini"
         pricing = model_pricing(model)
-        eligible = [row for row in rows if row["eligible"]]
+        original_tokens = reference_tokens = instruction_tokens = input_tokens = output_tokens = 0
+        estimate_limit = settings.get("batch_size")
+        eligible = []
+        for row in rows:
+            original = row.pop("original_text")
+            reference = row.pop("reference_text") if use_reference else None
+            row.pop("reference_text", None)
+            if not row["eligible"]:
+                continue
+            if estimate_limit and len(eligible) >= estimate_limit:
+                row.update(eligible=False, skip_reason="outside_queue_depth")
+                continue
+            prompt = build_prompt_payload(original, reference, settings)
+            try:
+                _, reserve = request_limits(prompt, pricing)
+            except ValueError:
+                row.update(eligible=False, skip_reason="chapter_prompt_too_large")
+                continue
+            metrics = prompt["metrics"]
+            original_tokens += metrics["prompt_original_tokens"]
+            reference_tokens += metrics["prompt_reference_tokens"]
+            instruction_tokens += metrics["prompt_instruction_tokens"]
+            input_tokens += sum(metrics[key] for key in ("prompt_original_tokens", "prompt_reference_tokens", "prompt_instruction_tokens"))
+            output_tokens += metrics["prompt_estimated_output_tokens"]
+            row["budget_reservation"] = reserve
+            eligible.append(row)
         inventory = self.translation_inventory_summary(novel_id, chapters)
         coverage = self.english_coverage_preview(novel_id, chapters)
         selection_diagnostics = dict(settings.get("_selection_diagnostics") or {})
@@ -1834,20 +1948,10 @@ class Database:
         missing_original_count = int(selection_diagnostics.get("missing_original_count", inventory["missing_original_count"]) or 0)
         already_translated_count = int(selection_diagnostics.get("already_translated_count", inventory["already_translated_count"]) or 0)
         available_eligible_count = int(selection_diagnostics.get("available_eligible_count", inventory["available_eligible_count"]) or 0)
-        input_chars = sum(row["original_chars"] + (row["reference_chars"] if use_reference and row["has_reference"] else 0) for row in eligible)
-        input_tokens = max(1, input_chars // 4) if eligible else 0
-        output_tokens = max(1, sum(row["original_chars"] for row in eligible) // 5) if eligible else 0
-        original_tokens = max(0, sum(row["original_chars"] for row in eligible) // 4)
-        reference_tokens = max(0, sum(row["reference_chars"] for row in eligible if use_reference and row["has_reference"]) // 4)
-        instruction_text = " ".join(
-            [
-                "Translate the Chinese source into natural professional English.",
-                str(settings.get("style_guide") or ""),
-                str(settings.get("glossary") or ""),
-            ]
-        )
-        instruction_tokens = max(0, len(instruction_text) // 4)
-        estimated_cost = (input_tokens / 1_000_000 * pricing["input"]) + (output_tokens / 1_000_000 * pricing["output"])
+        estimated_cost = token_cost(input_tokens, output_tokens, pricing["input"], pricing["output"])
+        reservation = round(sum(row["budget_reservation"] for row in eligible), 8)
+        largest_reservation = max((row["budget_reservation"] for row in eligible), default=0)
+        total_cap, chapter_cap = settings["max_total_budget"], settings["max_per_chapter_budget"]
         performance = self.performance_summary(model, novel_id)
         speed = speed_estimate(len(eligible), settings, performance)
         return {
@@ -1866,6 +1970,12 @@ class Database:
             "expected_workers": speed["expected_workers"],
             "duration_estimate": speed,
             "pricing_note": pricing["note"],
+            "budget_reservation": reservation,
+            "max_item_reservation": largest_reservation,
+            "within_budget": ((total_cap is None or reservation <= total_cap)
+                              and (chapter_cap is None or largest_reservation <= chapter_cap)),
+            "glossary_version": guidance["glossary_version"],
+            "guidance_version": guidance["guidance_version"],
             "selected_count": len(chapters),
             "eligible_count": len(eligible),
             "skipped_count": len(rows) - len(eligible),
@@ -1913,6 +2023,8 @@ class Database:
 
     def create_translation_job(self, novel_id: str, chapters: list[int], settings: dict[str, Any]) -> dict[str, Any]:
         settings = normalized_translation_settings(settings)
+        profile = self.translation_guidance(novel_id)
+        settings.update(guidance_snapshot(settings.get("glossary", profile["glossary"]), settings.get("style_guide", profile["style_guide"])))
         estimate = self.estimate_translation(novel_id, chapters, settings)
         eligible = [row for row in estimate["items"] if row["eligible"]]
         batch_size = int(settings.get("batch_size") or len(eligible) or 0)
@@ -1921,6 +2033,7 @@ class Database:
         now = utc_now()
         job_id = str(uuid.uuid4())
         model = estimate["model"]
+        settings.update(model=model, pricing=model_pricing(model), bounded_budget=True)
         with self.connect() as conn:
             conn.execute(
                 f"""
@@ -1960,7 +2073,7 @@ class Database:
                     VALUES (?, ?, ?, 'pending', 0, ?, ?, ?, ?)
                     ON CONFLICT(job_id, chapter_number) DO NOTHING
                     """,
-                    (job_id, novel_id, row["chapter_number"], estimate["estimated_cost"] / max(1, len(eligible)), model, now, now),
+                    (job_id, novel_id, row["chapter_number"], row["budget_reservation"], model, now, now),
                 )
         return self.translation_job(job_id) or {"id": job_id}
 
@@ -2095,13 +2208,14 @@ class Database:
         lease_expires = utc_after(lease_seconds)
         chapter_load_seconds = 0.0
         with self.connect() as conn:
-            job = conn.execute(f"SELECT * FROM {self.table('translation_jobs')} WHERE id = ?", (job_id,)).fetchone()
+            job = self._lock_translation_job(conn, job_id)
             if job is None:
                 return {"ok": False, "status": "missing", "message": "Translation job not found."}
             if job["status"] in {"paused", "cancelled", "completed", "failed"}:
                 return {"ok": True, "status": job["status"], "message": "Job is not currently claimable."}
 
-            settings = json.loads(job["settings_json"] or "{}") if job["settings_json"] else {}
+            settings = json.loads(job["settings_json"] or "{}")
+            settings["model"] = job["model"]
             stop_on_budget = bool(settings.get("stop_on_budget", True))
             max_total_budget = job["max_total_budget"]
             if stop_on_budget and max_total_budget is not None and float(job["actual_cost"] or 0) >= float(max_total_budget):
@@ -2156,6 +2270,23 @@ class Database:
             if item is None:
                 refreshed = self._refresh_translation_job_counts(conn, job_id, now)
                 return {"ok": True, "status": "empty", "job": refreshed}
+
+            if settings.get("bounded_budget"):
+                spent = conn.execute(
+                    f"SELECT SUM(attempts * estimated_cost) AS reserved FROM {self.table('translation_job_items')} WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                # Reserve one bounded request per attempt, including ambiguous transport failures.
+                per_chapter = job["max_per_chapter_budget"]
+                next_reservation = float(item["estimated_cost"])
+                if ((max_total_budget is not None and round(float(spent["reserved"] or 0) + next_reservation, 8) > float(max_total_budget))
+                    or (per_chapter is not None and round((int(item["attempts"]) + 1) * next_reservation, 8) > float(per_chapter))):
+                    conn.execute(
+                        f"UPDATE {self.table('translation_jobs')} SET status = 'paused', error = 'budget_reached', updated_at = ? WHERE id = ?",
+                        (now, job_id),
+                    )
+                    return {"ok": True, "status": "paused", "message": "Budget cannot reserve another attempt."}
+                settings["item_budget_reservation"] = next_reservation
 
             cursor = conn.execute(
                 f"""
@@ -2244,6 +2375,12 @@ class Database:
             )
         return bool(getattr(cursor, "rowcount", 0))
 
+    def _lock_translation_job(self, conn: Any, job_id: str) -> Any:
+        if self.config.backend == "sqlite":
+            conn.execute("BEGIN IMMEDIATE")
+        lock = " FOR UPDATE" if self.config.backend == "postgres" else ""
+        return conn.execute(f"SELECT * FROM {self.table('translation_jobs')} WHERE id = ?{lock}", (job_id,)).fetchone()
+
     def finish_translation_item(
         self,
         job_id: str,
@@ -2259,6 +2396,9 @@ class Database:
         metrics = dict(metrics or {})
         telemetry: tuple[str, str, float, int, int, int, int, bool, str | None] | None = None
         with self.connect() as conn:
+            job = self._lock_translation_job(conn, job_id)
+            if job is None:
+                return {"ok": False, "status": "missing", "message": "Translation job not found."}
             item = conn.execute(
                 f"SELECT * FROM {self.table('translation_job_items')} WHERE job_id = ? AND id = ?",
                 (job_id, item_id),
@@ -2270,17 +2410,19 @@ class Database:
             if timestamp_expired(item["lease_expires_at"], now):
                 return {"ok": False, "status": "stale_claim", "message": "Claim lease expired before save."}
 
-            job = conn.execute(f"SELECT * FROM {self.table('translation_jobs')} WHERE id = ?", (job_id,)).fetchone()
-            if job is None:
-                return {"ok": False, "status": "missing", "message": "Translation job not found."}
             if job["status"] == "cancelled":
                 return {"ok": True, "status": "cancelled", "message": "Job was cancelled before save."}
+            lock = " FOR UPDATE" if self.config.backend == "postgres" else ""
             chapter = conn.execute(
-                f"SELECT original_text, reference_text FROM {self.table('chapters')} WHERE novel_id = ? AND chapter_number = ?",
+                f"SELECT c.original_text, c.reference_text, {self._english_exists_sql('c')} AS has_english "
+                f"FROM {self.table('chapters')} c WHERE c.novel_id = ? AND c.chapter_number = ?{lock}",
                 (job["novel_id"], item["chapter_number"]),
             ).fetchone()
             original_chars = len(chapter["original_text"] or "") if chapter else 0
             duration_seconds = seconds_between(item["started_at"], now)
+            values = translation_result_values(result) if not (error or skipped_error) else None
+            if values is not None and not readable(values["text"]):
+                error = "invalid_provider_output"
 
             if skipped_error:
                 category = skipped_error
@@ -2307,30 +2449,32 @@ class Database:
                 )
                 telemetry = (job["model"], job["novel_id"], duration_seconds, original_chars, 0, 0, 0, False, category)
             else:
-                values = translation_result_values(result)
                 text = values["text"]
                 metrics.update(values.get("metrics") or {})
-                conn.execute(
-                    f"""
-                    UPDATE {self.table('chapters')}
-                    SET ai_text = ?, ai_char_count = ?, ai_model = ?, translated_at = ?,
-                        input_tokens = ?, output_tokens = ?, actual_cost = ?,
-                        translation_status = 'translated', translation_error = NULL, updated_at = ?
-                    WHERE novel_id = ? AND chapter_number = ?
-                    """,
-                    (
-                        text,
-                        len(text),
-                        job["model"],
-                        now,
-                        values["input_tokens"],
-                        values["output_tokens"],
-                        values["actual_cost"],
-                        now,
-                        job["novel_id"],
-                        item["chapter_number"],
-                    ),
-                )
+                settings = json.loads(job["settings_json"] or "{}")
+                proposal = not settings.get("only_untranslated", True) or bool(chapter and chapter["has_english"])
+                if not proposal:
+                    conn.execute(
+                        f"""
+                        UPDATE {self.table('chapters')}
+                        SET ai_text = ?, ai_char_count = ?, ai_model = ?, translated_at = ?,
+                            input_tokens = ?, output_tokens = ?, actual_cost = ?,
+                            translation_status = 'translated', translation_error = NULL, updated_at = ?
+                        WHERE novel_id = ? AND chapter_number = ?
+                        """,
+                        (
+                            text,
+                            len(text),
+                            job["model"],
+                            now,
+                            values["input_tokens"],
+                            values["output_tokens"],
+                            values["actual_cost"],
+                            now,
+                            job["novel_id"],
+                            item["chapter_number"],
+                        ),
+                    )
                 conn.execute(
                     f"""
                     UPDATE {self.table('translation_job_items')}
@@ -2348,10 +2492,12 @@ class Database:
                     text,
                     edition_type="AI",
                     source_label=job["model"],
-                    edition_key="ai",
-                    is_default=True,
+                    edition_key=PROPOSAL_PREFIX + str(job_id) if proposal else "ai",
+                    is_default=not proposal,
                     now=now,
-                    metadata={"model": job["model"], "job_id": job_id},
+                    metadata={"model": job["model"], "job_id": str(job_id),
+                              "glossary_version": settings.get("glossary_version"),
+                              "guidance_version": settings.get("guidance_version")},
                 )
                 telemetry = (job["model"], job["novel_id"], duration_seconds, original_chars, len(text), values["input_tokens"], values["output_tokens"], True, None)
             metrics.setdefault("total_duration_seconds", seconds_between(item["claimed_at"] or item["started_at"], now))
@@ -4358,6 +4504,10 @@ def normalized_translation_settings(settings: dict[str, Any]) -> dict[str, Any]:
     payload["stop_on_budget"] = bool(payload.get("stop_on_budget", True))
     payload["max_total_budget"] = optional_float(payload.get("max_total_budget"))
     payload["max_per_chapter_budget"] = optional_float(payload.get("max_per_chapter_budget"))
+    for key in ("max_total_budget", "max_per_chapter_budget"):
+        value = payload[key]
+        if settings.get(key) not in (None, "") and (value is None or not math.isfinite(value) or value < 0):
+            raise ValueError("Budget limits must be finite nonnegative amounts.")
     return payload
 
 
@@ -4616,24 +4766,6 @@ def parse_timestamp(value: Any) -> datetime | None:
         except ValueError:
             return None
     return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
-
-
-def model_pricing(model: str) -> dict[str, Any]:
-    # Estimates are intentionally centralized and labelled approximate; real usage is stored from provider responses when available.
-    configured = os.getenv("MODEL_PRICE_USD_PER_1M_JSON")
-    if configured:
-        try:
-            prices = json.loads(configured)
-            if model in prices:
-                return {"input": float(prices[model]["input"]), "output": float(prices[model]["output"]), "note": "Configured approximate pricing."}
-        except Exception:
-            pass
-    defaults = {
-        "gpt-4o-mini": {"input": 0.15, "output": 0.60},
-        "gpt-4o": {"input": 2.50, "output": 10.00},
-    }
-    price = defaults.get(model, defaults["gpt-4o-mini"])
-    return {"input": price["input"], "output": price["output"], "note": "Approximate server-side pricing; verify before large runs."}
 
 
 def clean_chapter_title(chapter_number: int, value: str | None) -> str:

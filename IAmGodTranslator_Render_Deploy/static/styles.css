@@ -5894,3 +5894,8 @@ body[data-palette="paper"] .accent-option span::before { background: var(--accen
   .reader-panel .reader-toolbar { grid-template-columns: auto minmax(0, 1fr) minmax(0, max-content) !important; }
   .reader-toolbar-actions { min-width: 0; flex-wrap: wrap; justify-content: flex-end; }
 }
+
+.edition-review-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

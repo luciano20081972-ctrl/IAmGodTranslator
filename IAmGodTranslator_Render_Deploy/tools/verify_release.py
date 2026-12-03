@@ -68,6 +68,7 @@ REGRESSION = FAST + SOURCE + (
     website_check("translation-scheduler", "qa_v10_3_translation_scheduler"),
     website_check("translation-performance", "qa_v10_4_translation_performance"),
     website_check("translation-selector", "qa_v10_6_translation_selector"),
+    website_check("translation-quality", "qa_translation_quality"),
     website_check("content-import", "qa_v10_5_content_import_editions", unittest=True),
     website_check("backup-manifest", "qa_backup_manifest_hotfix"),
     website_check("desktop-integration", "qa_v10_6_desktop_integration", unittest=True),
@@ -104,7 +105,7 @@ REGRESSION = FAST + SOURCE + (
 )
 POSTGRES = (
     Check("postgres-auth", WEBSITE, "python", ("tools/qa_v11_rc2_postgres_auth.py",),
-          ("tools/qa_v11_rc2_postgres_auth.py", "tools/qa_reading_locator.py")),
+          ("tools/qa_v11_rc2_postgres_auth.py", "tools/qa_reading_locator.py", "tools/qa_translation_quality.py")),
 )
 PROFILES = {"fast": FAST, "source": SOURCE, "regression": REGRESSION, "postgres": POSTGRES}
 BUILD_ID = re.compile(r"[0-9a-f]{64}")
