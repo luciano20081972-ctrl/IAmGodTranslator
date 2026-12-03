@@ -627,7 +627,7 @@ async function refreshSession() {
 async function loadAuth() {
   try {
     state.authConfig = await api("/api/auth/config");
-    if (state.authConfig.configured && window.supabase?.createClient) {
+    if (state.authConfig.configured && state.authConfig.mode !== "native" && window.supabase?.createClient) {
       state.supabaseClient = window.supabase.createClient(state.authConfig.supabase_url, state.authConfig.supabase_publishable_key);
       state.supabaseClient.auth.onAuthStateChange(() => refreshAccount());
     }
@@ -3835,8 +3835,9 @@ function renderAccountSettings(intent = "") {
       <div class="actions"><button id="signOutBtn" type="button">Sign Out</button>${state.admin ? `<button id="exitAdminBtn" type="button">Exit Admin Mode</button>` : `<a class="button" href="#/admin">Admin Login</a>`}</div>
     </section>`;
   }
-  const configured = Boolean(state.authConfig?.configured && state.supabaseClient);
-  const title = intent === "signup" ? "Create Account" : intent === "forgot-password" || intent === "reset-password" ? "Reset Password" : "Sign In";
+  const native = state.authConfig?.mode === "native";
+  const configured = Boolean(state.authConfig?.configured && (native || state.supabaseClient));
+  const title = native ? "Sign In" : intent === "signup" ? "Create Account" : intent === "forgot-password" || intent === "reset-password" ? "Reset Password" : "Sign In";
   if (!configured) {
     return `<section class="account-landing auth-unavailable">
       <div class="account-copy">
@@ -3859,17 +3860,17 @@ function renderAccountSettings(intent = "") {
     </div>
     <div class="auth-card">
       <form id="authForm" class="auth-form">
-        <label>Email<input id="authEmail" type="email" autocomplete="email" placeholder="reader@example.com"></label>
+        ${native ? '<label>Login<input id="authEmail" type="text" autocomplete="username" required maxlength="160"></label>' : '<label>Email<input id="authEmail" type="email" autocomplete="email" placeholder="reader@example.com"></label>'}
         <label>Password<span class="password-field"><input id="authPassword" type="password" autocomplete="current-password" placeholder="Password"><button id="toggleAuthPassword" type="button" aria-label="Show password">Show</button></span></label>
         <p id="authStatus" class="field-error" role="status" aria-live="polite"></p>
         <div class="auth-actions">
           <button class="primary" id="signInBtn" type="submit">Sign In</button>
-          <button id="googleBtn" type="button">Continue with Google</button>
+          ${native ? "" : '<button id="googleBtn" type="button">Continue with Google</button>'}
         </div>
-        <div class="auth-secondary">
+        ${native ? '<p class="muted">Contact the library operator for account enrollment or password recovery.</p>' : `<div class="auth-secondary">
           <button id="signUpBtn" type="button">Create Account</button>
           <button id="forgotBtn" type="button">Forgot Password</button>
-        </div>
+        </div>`}
       </form>
       <div class="actions account-footer"><a class="button" href="#/home">Back</a></div>
     </div>
@@ -5021,12 +5022,22 @@ function bindAccountControls() {
 }
 
 async function authEmailPassword(mode) {
-  if (!state.supabaseClient) return toast("Account features are not configured.");
+  const native = state.authConfig?.mode === "native";
+  if (!native && !state.supabaseClient) return toast("Account features are not configured.");
   const email = document.querySelector("#authEmail")?.value;
   const password = document.querySelector("#authPassword")?.value;
-  if (!email || !password) return setAuthStatus("Enter your email and password.");
+  if (!email || !password) return setAuthStatus(native ? "Enter your login and password." : "Enter your email and password.");
   setAuthLoading(true, mode === "signUp" ? "Creating account..." : "Signing in...");
   try {
+    if (native) {
+      await api("/api/auth/login", {method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({login: email, password})});
+      await refreshAccount();
+      if (!state.account) return setAuthStatus("The account session is unavailable. Try again.");
+      await refreshSession();
+      openSettings("account");
+      return toast("Signed in.");
+    }
     const result = mode === "signUp"
       ? await state.supabaseClient.auth.signUp({email, password})
       : await state.supabaseClient.auth.signInWithPassword({email, password});
@@ -5038,8 +5049,10 @@ async function authEmailPassword(mode) {
     await refreshSession();
     openSettings("account");
     toast(mode === "signUp" ? "Check your email to confirm your account." : "Signed in.");
-  } catch {
-    setAuthStatus("Could not complete sign-in. Check your connection and try again.");
+  } catch (error) {
+    setAuthStatus(error.status === 401 ? "Invalid login or password."
+      : error.status === 429 ? "Too many attempts. Try again in one minute."
+      : "Could not complete sign-in. Check your connection and try again.");
   } finally {
     setAuthLoading(false);
   }
@@ -5086,9 +5099,18 @@ async function signInWithGoogle() {
 }
 
 async function signOut() {
-  if (state.supabaseClient) await state.supabaseClient.auth.signOut();
-  state.account = null;
-  state.personal = null;
+  if (state.authConfig?.mode === "native") {
+    try {
+      await api("/api/auth/logout", {method: "POST"});
+    } catch {
+      return toast("Sign-out could not reach the server. Try again.");
+    }
+    await refreshAccount();
+  } else {
+    if (state.supabaseClient) await state.supabaseClient.auth.signOut();
+    state.account = null;
+    state.personal = null;
+  }
   await refreshSession();
   renderNav();
   openSettings("account");
