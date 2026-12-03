@@ -99,11 +99,14 @@ def absolute_file(value):
 
 def pg_check(plan):
     pg = plan["postgres"]
-    for key in ("database", "schema"):
-        require(re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", pg[key]), "Invalid PostgreSQL database or schema.")
+    for key in ("database", "schema", "app_role"):
+        require(re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", pg[key]), "Invalid PostgreSQL database, schema, or role.")
     require(hash_id(pg["container_id"]), "Pin the full existing PostgreSQL container ID.")
     query = (f"SELECT system_identifier::text, current_database() FROM pg_control_system(); "
-             f"SELECT EXISTS (SELECT FROM pg_namespace WHERE nspname = '{pg['schema']}');")
+             f"SELECT has_database_privilege(oid, current_database(), 'CREATE') "
+             f"AND has_schema_privilege(oid, to_regnamespace('{pg['schema']}'), 'USAGE') "
+             f"AND has_schema_privilege(oid, to_regnamespace('{pg['schema']}'), 'CREATE') "
+             f"AND rolcanlogin AND NOT rolsuper FROM pg_roles WHERE rolname = '{pg['app_role']}';")
     if pg.get("inspection_password_file"):
         path = pg["inspection_password_file"]
         require(re.fullmatch(r"/[a-zA-Z0-9_./-]+", path) and ".." not in Path(path).parts,
@@ -116,13 +119,15 @@ def pg_check(plan):
     actual = run([*DOCKER, "exec", "--user", "postgres", pg["container_id"], *prefix, "psql", "-X", "-w",
                   "-v", "ON_ERROR_STOP=1", "-At", "-U", "homelab_admin", "-d", pg["database"], "-c", query],
                  "Read-only local PostgreSQL identity check").splitlines()
-    require(actual == [f'{pg["system_id"]}|{pg["database"]}', "t"], "PostgreSQL identity or schema differs.")
+    require(actual == [f'{pg["system_id"]}|{pg["database"]}', "t"],
+            "PostgreSQL identity, schema, or the qualified startup privileges differ.")
 
 
 def pg_dsn(value, pg, schema):
     parsed = urlsplit(value)
     require(parsed.scheme in {"postgres", "postgresql", "postgresql+psycopg"}
             and parsed.hostname == pg["hostname"] and (parsed.port or 5432) == pg["port"]
+            and parsed.username == pg["app_role"]
             and parsed.path == "/" + pg["database"] and schema == pg["schema"] and (not parsed.query or parsed.query in {"sslmode=prefer", "sslmode=require", "sslmode=verify-full", "sslmode=disable"}),
             "Application DSN differs from the approved local PostgreSQL target.")
 

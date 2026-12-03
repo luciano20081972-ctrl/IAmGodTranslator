@@ -14,7 +14,8 @@
     "schema": "REPLACE",
     "hostname": "REPLACE",
     "port": 5432,
-    "inspection_password_file": null
+    "inspection_password_file": null,
+    "app_role": "REPLACE_APPLICATION_LOGIN_ROLE"
   },
   "previous_ids": {
     "warm": "REPLACE"

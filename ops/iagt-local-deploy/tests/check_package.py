@@ -38,7 +38,7 @@ def main():
         assert subprocess.run(arguments, env=missing, capture_output=True).returncode != 0
         model = json.loads(subprocess.check_output(arguments, env=environment))
         pg = {"hostname": "postgres", "port":5432, "database":"iagt_auth_fixture",
-              "schema":"library", "container_id":"0"*64}
+              "schema":"library", "container_id":"0"*64, "app_role":"fixture"}
         with patch.object(operator, "SECRETS", secret_files), patch.object(operator, "inspect_container", return_value={
             "NetworkSettings":{"Networks":{"default":{"Aliases":["postgres"]},
                                            model["networks"]["default"]["name"]:{"Aliases":["postgres"]}}}

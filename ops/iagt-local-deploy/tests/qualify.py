@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import importlib.util
 import os
+import secrets
 from pathlib import Path
 import socket
 import subprocess
@@ -12,6 +13,7 @@ from urllib.parse import urlsplit
 import uuid
 
 import psycopg
+from psycopg import sql
 import requests
 
 DIRECTORY = Path(__file__).resolve().parents[1]
@@ -57,8 +59,15 @@ def main():
     parsed = urlsplit(url)
     assert parsed.hostname == "127.0.0.1" and parsed.path == "/iagt_auth_fixture"
     schema = f"operator_{uuid.uuid4().hex}"
+    app_role = f"role_{uuid.uuid4().hex}"
+    fixture_password = secrets.token_urlsafe(24)
+    with psycopg.connect(url, autocommit=True) as setup:
+        setup.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
+            sql.Identifier(app_role), sql.Literal(fixture_password)))
+        setup.execute(sql.SQL("GRANT CREATE ON DATABASE iagt_auth_fixture TO {}").format(sql.Identifier(app_role)))
+    app_url = parsed._replace(netloc=f"{app_role}:{fixture_password}@{parsed.hostname}:{parsed.port}").geturl()
     os.environ["DB_SCHEMA"] = schema
-    db = Database(url)
+    db = Database(app_url)
     assert db.config.backend == "postgres"
     db.initialize()
     db.save_novel_metadata("fixture-library", {"title": "Fixture Library"})
@@ -66,14 +75,15 @@ def main():
     with db.connect() as conn:
         version = conn.execute("SHOW server_version").fetchone()["server_version"]
         assert version.startswith("18.")
-        identity = conn.execute("SELECT system_identifier::text FROM pg_control_system()").fetchone()["system_identifier"]
+    with psycopg.connect(url) as admin:
+        identity = admin.execute("SELECT system_identifier::text FROM pg_control_system()").fetchone()[0]
     operator.pg_check({"postgres": {"container_id": os.environ["IAGT_AUTH_FIXTURE_CONTAINER"],
-                                     "system_id": identity, "database": parsed.path[1:], "schema": schema}})
-    operator.pg_dsn(url, {"hostname": parsed.hostname, "port": parsed.port, "database": parsed.path[1:],
-                          "schema": schema}, schema)
+                                     "system_id": identity, "database": parsed.path[1:], "schema": schema, "app_role": app_role}})
+    operator.pg_dsn(app_url, {"hostname": parsed.hostname, "port": parsed.port, "database": parsed.path[1:],
+                          "schema": schema, "app_role": app_role}, schema)
     try:
-        operator.pg_dsn(url, {"hostname": parsed.hostname, "port": parsed.port, "database": "wrong",
-                              "schema": schema}, schema)
+        operator.pg_dsn(app_url, {"hostname": parsed.hostname, "port": parsed.port, "database": "wrong",
+                              "schema": schema, "app_role": app_role}, schema)
     except operator.Stop:
         pass
     else:
@@ -91,7 +101,7 @@ def main():
                           f"main.ADMIN_PASSWORD_SECRET_FILE = {str(root / 'fixture-password')!r}\n"
                           f"main.ADMIN_SESSION_SECRET_FILE = {str(root / 'fixture-session')!r}\n"
                           "app = main.app\n")
-        environment = dict(os.environ, DATABASE_URL=url, TRANSLATION_AUTOSTART="false",
+        environment = dict(os.environ, DATABASE_URL=app_url, TRANSLATION_AUTOSTART="false",
                            PYTHONPATH=os.pathsep.join([str(root), str(APP)]))
         for name in ("ADMIN_PASSWORD", "ADMIN_SESSION_SECRET"):
             environment.pop(name, None)
@@ -116,6 +126,8 @@ def main():
             assert client.post(base + "/api/admin/login", json={"password":password}, timeout=5).status_code == 503
     with psycopg.connect(url, autocommit=True) as conn:
         conn.execute(f'DROP SCHEMA "{schema}" CASCADE')
+        conn.execute(sql.SQL("REVOKE CREATE ON DATABASE iagt_auth_fixture FROM {}").format(sql.Identifier(app_role)))
+        conn.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(app_role)))
     print("PASS PostgreSQL 18 and homelab_admin identity, local file secrets, admin login/session/logout, wrong-password and protected-route denial, healthy warm without password reproduces 503")
 
 
