@@ -21,6 +21,7 @@ def main():
         database_url = "postgresql://fixture@postgres/iagt_auth_fixture"
         dsn_file = root / "database_url"
         dsn_file.write_text(database_url + "\n")
+        dsn_file.chmod(0o600)
         for name in secret_files.values():
             Path(name).write_text("isolated fixture\n")
             Path(name).chmod(0o600)
