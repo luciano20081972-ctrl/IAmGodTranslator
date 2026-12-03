@@ -54,7 +54,7 @@ class SyncManager:
             self.profile()
             return self._client
 
-    def sign_in_admin(self, password: str, *, expected_url: str) -> None:
+    def sign_in_admin(self, password: str | None, *, expected_url: str) -> None:
         with self._session_lock:
             original = self._client
             if original.base_url != expected_url:

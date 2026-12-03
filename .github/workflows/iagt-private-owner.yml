@@ -1,0 +1,54 @@
+name: IAGT private-owner HTTPS and PostgreSQL 18
+
+on:
+  pull_request:
+    branches: [codex/iagt-local-deploy-prep]
+    paths: ['IAmGodTranslator_Render_Deploy/**', 'GodTranslator_Desktop_Companion/**', 'ops/iagt-local-deploy/**', '.github/workflows/iagt-private-owner.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  rehearsal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    services:
+      postgres:
+        image: postgres@sha256:882236b897e39051d2368c5ccc6cda944904723506b2dfc97f2a8f5bc9afa382
+        env:
+          POSTGRES_DB: iagt_auth_fixture
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres -d iagt_auth_fixture"
+          --health-interval 5s --health-timeout 4s --health-retries 20
+    env:
+      REVIEW_SHA: ${{ github.event.pull_request.head.sha }}
+      IAGT_AUTH_FIXTURE_DSN: postgresql://postgres@127.0.0.1:5432/iagt_auth_fixture
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify exact review head
+        run: |
+          test "$(git rev-parse HEAD)" = "$REVIEW_SHA"
+          git rev-parse HEAD HEAD^{tree}
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12.14'
+      - name: Install pinned fixture dependencies
+        run: |
+          python -m pip --isolated --disable-pip-version-check install --index-url https://pypi.org/simple \
+            --require-hashes --only-binary :all: -r .github/qualification/python-linux-x86_64-cp312.lock
+          python .github/qualification/check_dependencies.py
+      - name: Install pinned Python Playwright Chromium
+        run: python -m playwright install --with-deps chromium
+      - name: Verify private-owner isolation, PostgreSQL 18 and browser behavior
+        env:
+          IAGT_AUTH_FIXTURE_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          export IAGT_AUTH_FIXTURE_CHROMIUM="$(python -c 'from playwright.sync_api import sync_playwright; manager=sync_playwright().start(); print(manager.chromium.executable_path); manager.stop()')"
+          python IAmGodTranslator_Render_Deploy/tools/qa_private_owner.py
+          python IAmGodTranslator_Render_Deploy/tools/qa_native_auth.py
+          python ops/iagt-local-deploy/tests/check_owner.py

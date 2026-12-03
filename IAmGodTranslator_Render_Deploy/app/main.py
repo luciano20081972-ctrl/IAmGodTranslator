@@ -33,7 +33,7 @@ except ModuleNotFoundError:
     GZipMiddleware = None
 
 from app.db import Database, PLATFORM_BACKUP_TABLE_NAMES
-from app import native_auth
+from app import native_auth, owner_auth
 from app.translation_quality import NEW_MODELS, STANDARD_PRICES, build_prompt_payload, model_pricing, request_limits, token_cost
 from app.content_import import payload_from_uploads
 from app.acquisition import ExecutionStrategy, FixtureNovelAdapter, RateLimitPolicy
@@ -241,7 +241,20 @@ class RequestUser:
 
 @app.on_event("startup")
 def startup() -> None:
-    native = native_auth.mode() == "native"
+    mode = native_auth.mode()
+    native = mode == "native"
+    if mode == "owner":
+        if (not owner_auth.LISTENER_ACTIVE or not native_auth.enabled()
+                or os.getenv("TRANSLATION_AUTOSTART") != "false"):
+            raise RuntimeError("Owner mode requires the peer-checked listener and disabled translation autostart")
+        owner = owner_auth.configuration()
+        if database.config.backend != "postgres" or not owner_auth.existing_profile(database, owner):
+            raise RuntimeError("The approved owner UUID is absent or disabled in this PostgreSQL schema")
+        app.state.private_owner = owner
+        # Owner cutover starts from the qualified existing library. No content
+        # backfill, interrupted-job rewrite or automatic execution on this path.
+        owner_auth.initialize(database, owner)
+        return
     if native:
         native_auth.origin()
         if database.config.backend != "postgres":
@@ -255,8 +268,11 @@ def startup() -> None:
 
 @app.get("/", response_class=HTMLResponse)
 def index() -> HTMLResponse:
+    page = (ROOT / "templates" / "index.html").read_text(encoding="utf-8")
+    if native_auth.mode() == "owner":
+        page = page.replace("<body>", '<body data-private-owner="true">', 1)
     return HTMLResponse(
-        (ROOT / "templates" / "index.html").read_text(encoding="utf-8"),
+        page,
         headers={"Cache-Control": "no-cache, must-revalidate"},
     )
 
@@ -282,6 +298,18 @@ def web_manifest() -> Response:
 
 @app.get("/sw.js")
 def service_worker() -> Response:
+    if native_auth.mode() == "owner":
+        # Replace older app-shell workers. New private data always requires live authentication.
+        script = """
+        self.addEventListener('install', event => event.waitUntil(self.skipWaiting()));
+        self.addEventListener('activate', event => event.waitUntil((async () => {
+          for (const key of await caches.keys()) {
+            if (key.startsWith('iagt-app-shell-')) await caches.delete(key);
+          }
+          await self.clients.claim();
+        })()));
+        """
+        return Response(script, media_type="application/javascript", headers={"Service-Worker-Allowed": "/"})
     return Response(
         (ROOT / "static" / "sw.js").read_text(encoding="utf-8"),
         media_type="application/javascript",
@@ -291,6 +319,19 @@ def service_worker() -> Response:
 
 async def platform_cache_headers(request: Request, call_next: Any) -> Response:
     path = request.url.path
+    private = native_auth.mode() == "owner"
+    if private:
+        owner = getattr(request.app.state, "private_owner", None)
+        if not owner or not owner_auth.admissible(request, owner):
+            return JSONResponse({"detail": "private_owner_required"}, status_code=403,
+                                headers={"Cache-Control": "private, no-store"})
+        if request.method not in {"GET", "HEAD", "OPTIONS"} and not owner_auth.valid_write(request, owner):
+            return JSONResponse({"detail": "origin_not_allowed"}, status_code=403,
+                                headers={"Cache-Control": "private, no-store"})
+        request.state.owner_profile = await run_in_threadpool(owner_auth.existing_profile, database, owner)
+        if not request.state.owner_profile:
+            return JSONResponse({"detail": "private_owner_required"}, status_code=403,
+                                headers={"Cache-Control": "private, no-store"})
     if (request.method not in {"GET", "HEAD", "OPTIONS"} and path.startswith("/api/")
             and native_auth.mode() == "native"
             and (path in {"/api/auth/login", "/api/auth/logout", "/api/admin/login", "/api/admin/logout"}
@@ -299,6 +340,8 @@ async def platform_cache_headers(request: Request, call_next: Any) -> Response:
         return JSONResponse({"detail": "origin_not_allowed"}, status_code=403,
                             headers={"Cache-Control": "no-store"})
     response = await call_next(request)
+    if private:
+        response.headers["Cache-Control"] = "private, no-store"
     if path == "/healthz" or path.startswith("/api/") or path.startswith("/auth/"):
         response.headers.setdefault("Cache-Control", "no-store")
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -374,6 +417,8 @@ def desktop_health() -> dict[str, object]:
 
 @app.post("/api/admin/login")
 def admin_login(request: Request, response: Response, payload: dict[str, Any] = Body(...)) -> dict[str, object]:
+    if native_auth.mode() == "owner":
+        raise HTTPException(404, detail="account_sign_in_unavailable")
     expected = runtime_secret("ADMIN_PASSWORD", ADMIN_PASSWORD_SECRET_FILE)
     if not expected:
         raise HTTPException(status_code=503, detail="admin_password_not_configured")
@@ -403,6 +448,8 @@ def admin_login(request: Request, response: Response, payload: dict[str, Any] = 
 
 @app.post("/api/admin/logout")
 def admin_logout(request: Request, response: Response) -> dict[str, object]:
+    if native_auth.mode() == "owner":
+        raise HTTPException(404, detail="account_sign_in_unavailable")
     if native_auth.mode() == "native":
         native_auth.admin_session(database, request.cookies.get(SESSION_COOKIE), admin_session_secret(), revoke=True)
     response.delete_cookie(SESSION_COOKIE)
@@ -425,6 +472,8 @@ def admin_session(request: Request) -> dict[str, object]:
 
 @app.get("/api/auth/config")
 def auth_config() -> dict[str, object]:
+    if native_auth.mode() == "owner":
+        return {"ok": True, "mode": "owner", "configured": True, "providers": {"email": False, "google": False}}
     if native_auth.mode() == "native":
         return {"ok": True, "mode": "native", "configured": native_auth.enabled(),
                 "providers": {"email": native_auth.enabled(), "google": False}}
@@ -474,6 +523,25 @@ async def native_login(request: Request, response: Response) -> dict[str, bool]:
     return {"ok": True}
 
 
+@app.put("/api/owner/admin")
+def owner_admin_mode(request: Request, response: Response, payload: dict[str, Any] = Body(...)) -> dict[str, bool]:
+    if native_auth.mode() != "owner":
+        raise HTTPException(404, detail="owner_mode_unavailable")
+    user = require_user(request)
+    if set(payload) != {"active"} or type(payload["active"]) is not bool:
+        raise HTTPException(400, detail="invalid_admin_mode")
+    active = payload["active"]
+    token = owner_auth.set_admin(database, request.app.state.private_owner, request.cookies.get(owner_auth.COOKIE), active)
+    if token:
+        response.set_cookie(owner_auth.COOKIE, token, httponly=True, secure=True, samesite="strict",
+                            max_age=owner_auth.ADMIN_SECONDS)
+    else:
+        response.delete_cookie(owner_auth.COOKIE, httponly=True, secure=True, samesite="strict")
+    audit_event("owner_admin_enabled" if active else "owner_admin_disabled", actor_role="owner",
+                target_type="admin_session", target_id=user.user_id, summary="Owner changed administrator mode")
+    return {"ok": True, "admin": active}
+
+
 @app.post("/api/auth/logout")
 def native_logout(request: Request, response: Response) -> dict[str, bool]:
     if native_auth.mode() != "native":
@@ -489,14 +557,17 @@ def account_me(request: Request) -> dict[str, object]:
     user = account_user(request)
     if not user:
         return {"ok": True, "authenticated": False, "role": "guest", "auth": auth_config()}
-    if native_auth.mode() == "native":
+    if native_auth.mode() in {"native", "owner"}:
         profile = database.user_profile(user.user_id) or {}
     else:
         profile = database.ensure_user_profile(user.user_id, user.email, user.role, user.display_name, user.avatar_url)
+    display = sanitize_profile(profile)
+    if native_auth.mode() == "owner":
+        display.update(role=user.role, email=None, avatar_url=None)
     return {
         "ok": True,
         "authenticated": True,
-        "user": sanitize_profile(profile),
+        "user": display,
         "preferences": database.user_preferences(user.user_id),
     }
 
@@ -667,12 +738,20 @@ def runtime_secret(env_name: str, file_path: str) -> str:
 
 
 def current_user(request: Request) -> RequestUser | None:
+    if native_auth.mode() == "owner":
+        return account_user(request)
     if valid_admin_cookie(request):
         return RequestUser(user_id="admin-password", email=None, role="admin", display_name="Admin")
     return account_user(request)
 
 
 def account_user(request: Request) -> RequestUser | None:
+    if native_auth.mode() == "owner":
+        profile = getattr(request.state, "owner_profile", None)
+        if not profile:
+            return None
+        return RequestUser(user_id=profile["user_id"], email=None, role="admin" if valid_admin_cookie(request) else "user",
+                           display_name=profile.get("display_name"), avatar_url=None)
     if native_auth.mode() == "native":
         if not native_auth.enabled():
             return None
@@ -789,6 +868,13 @@ def base64_url_decode(value: str) -> bytes:
 
 
 def valid_admin_cookie(request: Request) -> bool:
+    if native_auth.mode() == "owner":
+        if not getattr(request.state, "owner_profile", None):
+            return False
+        if not hasattr(request.state, "owner_admin"):
+            request.state.owner_admin = owner_auth.elevated(database, request.app.state.private_owner,
+                                                           request.cookies.get(owner_auth.COOKIE))
+        return request.state.owner_admin
     token = request.cookies.get(SESSION_COOKIE)
     if not token:
         return False

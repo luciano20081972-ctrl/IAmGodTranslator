@@ -52,6 +52,8 @@ const READER_PROGRESS_SYNC_INTERVAL_MS = 5_000;
 const SEARCH_LIBRARY_FIELDS = ["title", "alternate", "author", "description", "status", "language", "tags", "counts", "source"];
 const SEARCH_CHAPTER_FIELDS = ["number", "title", "displayLabel", "status", "flags"];
 
+const PRIVATE_OWNER = document.body.dataset.privateOwner === "true";
+
 const state = {
   novels: [],
   currentNovelId: localStorage.getItem("gt-current-novel") || "",
@@ -141,7 +143,9 @@ async function apiOnce(path, options = {}) {
     response = await fetch(path, {
       ...fetchOptions,
       credentials: "same-origin",
-      headers: {"Accept": "application/json", ...(token ? {"Authorization": `Bearer ${token}`} : {}), ...headers},
+      ...(PRIVATE_OWNER ? {cache: "no-store"} : {}),
+      headers: {"Accept": "application/json", ...(token ? {"Authorization": `Bearer ${token}`} : {}),
+        ...headers, ...(PRIVATE_OWNER ? {"X-IAGT-Owner-Intent": "1"} : {})},
     });
   } catch (error) {
     if (error.name === "AbortError") throw error;
@@ -159,6 +163,17 @@ async function apiOnce(path, options = {}) {
     throw error;
   }
   if (!response.ok) {
+    if (PRIVATE_OWNER && payload?.detail === "private_owner_required") {
+      state.admin = false;
+      state.role = "guest";
+      state.account = null;
+      state.novels = [];
+      state.personal = null;
+      activeReaderPosition = null;
+      invalidateCache();
+      renderNav();
+      setError("Connect to Tailscale with the approved owner identity.");
+    }
     const serverError = payload?.error || {};
     const detail = serverError.message || payload?.message || payload?.detail || `Request failed: ${response.status}`;
     const stage = serverError.stage || payload?.stage;
@@ -181,6 +196,7 @@ async function apiOnce(path, options = {}) {
 }
 
 async function cachedApi(path, ttl = CACHE_TTL_MS) {
+  if (PRIVATE_OWNER) return api(path);
   const cached = state.cache.get(path);
   if (cached && Date.now() - cached.time < ttl) return cached.payload;
   if (cacheRequestMap.has(path)) return cacheRequestMap.get(path);
@@ -195,6 +211,7 @@ async function cachedApi(path, ttl = CACHE_TTL_MS) {
 }
 
 function readPublicCache(path, maxAge = PUBLIC_CACHE_TTL_MS) {
+  if (PRIVATE_OWNER) return null;
   try {
     const cached = JSON.parse(localStorage.getItem(`${PUBLIC_CACHE_PREFIX}${path}`) || "null");
     if (!cached || Date.now() - Number(cached.time || 0) > maxAge) return null;
@@ -205,6 +222,7 @@ function readPublicCache(path, maxAge = PUBLIC_CACHE_TTL_MS) {
 }
 
 function writePublicCache(path, payload) {
+  if (PRIVATE_OWNER) return;
   try {
     localStorage.setItem(`${PUBLIC_CACHE_PREFIX}${path}`, JSON.stringify({time: Date.now(), payload}));
   } catch {
@@ -213,6 +231,7 @@ function writePublicCache(path, payload) {
 }
 
 function rememberCachePayload(path, payload) {
+  if (PRIVATE_OWNER) return;
   state.cache.set(path, {time: Date.now(), payload});
   const readerKeys = [...state.cache.keys()].filter((key) => key.includes("/chapters/"));
   while (readerKeys.length > READER_CACHE_LIMIT) {
@@ -242,7 +261,7 @@ function readerPersistentKey(novelId, chapterNumber, source) {
 }
 
 function openReaderPersistentDb() {
-  if (readerPersistentCache.unavailable || !("indexedDB" in window)) return Promise.resolve(null);
+  if (PRIVATE_OWNER || readerPersistentCache.unavailable || !("indexedDB" in window)) return Promise.resolve(null);
   if (readerPersistentCache.dbPromise) return readerPersistentCache.dbPromise;
   readerPersistentCache.dbPromise = new Promise((resolve) => {
     const request = indexedDB.open("iagt-reader-cache-v1", 1);
@@ -459,7 +478,7 @@ function renderProfileMenu() {
     ["Settings", "#/settings", true],
     ...(hasLocalBookmarks ? [["Bookmarks", "#/bookmarks", true]] : []),
     ...(hasLocalHistory ? [["History", "#/history", true]] : []),
-    ["Sign In", "#/account", true],
+    ...(!PRIVATE_OWNER ? [["Sign In", "#/account", true]] : []),
   ];
   const accountItems = signedIn ? [
     ["Account", "#/account", true],
@@ -474,8 +493,10 @@ function renderProfileMenu() {
     ["Translator Workspace", `#/translate/${state.currentNovelId}`, canTranslate()],
     ["Admin", "#/admin", state.admin],
   ].filter(([, , visible]) => visible);
-  const adminExit = state.admin ? `<button type="button" id="profileExitAdmin">Exit Admin Mode</button>` : "";
-  const accountExit = signedIn ? `<button type="button" id="profileSignOut">Sign Out</button>` : "";
+  const adminExit = PRIVATE_OWNER && signedIn
+    ? `<button type="button" id="profileOwnerAdmin" aria-pressed="${state.admin}">Administrator mode</button>`
+    : state.admin ? `<button type="button" id="profileExitAdmin">Exit Admin Mode</button>` : "";
+  const accountExit = signedIn && !PRIVATE_OWNER ? `<button type="button" id="profileSignOut">Sign Out</button>` : "";
   const group = (label, items) => items.length ? `<div class="profile-menu-group"><span>${escapeHtml(label)}</span>${items.map(([text, href]) => `<a href="${escapeAttr(href)}">${escapeHtml(text)}</a>`).join("")}</div>` : "";
   profileMenuItems.innerHTML = `
     <div class="profile-menu-header"><div><strong>${escapeHtml(profileLabel())}</strong><span>${signedIn ? "Signed in" : state.admin ? "Admin mode" : "Reading as guest"}</span></div><button type="button" id="profileMenuClose" aria-label="Close menu">Close</button></div>
@@ -487,6 +508,9 @@ function renderProfileMenu() {
   profileMenuItems.querySelectorAll("a").forEach((link) => link.addEventListener("click", () => { if (profileMenu) profileMenu.open = false; }));
   profileMenuItems.querySelector("#profileMenuClose")?.addEventListener("click", dismissProfileMenu);
   profileMenuItems.querySelector("#profileSignOut")?.addEventListener("click", () => { if (profileMenu) profileMenu.open = false; signOut(); });
+  profileMenuItems.querySelector("#profileOwnerAdmin")?.addEventListener("click", (event) => {
+    changeOwnerAdmin(!state.admin, event.currentTarget);
+  });
   profileMenuItems.querySelector("#profileExitAdmin")?.addEventListener("click", () => { if (profileMenu) profileMenu.open = false; exitAdminMode(); });
 }
 
@@ -587,7 +611,7 @@ function registerServiceWorker() {
   if (!("serviceWorker" in navigator)) return;
   if (!window.isSecureContext && !["localhost", "127.0.0.1"].includes(window.location.hostname)) return;
   window.addEventListener("load", () => {
-    navigator.serviceWorker.register("/sw.js")
+    navigator.serviceWorker.register("/sw.js", PRIVATE_OWNER ? {updateViaCache: "none"} : undefined)
       .then((registration) => {
         if (registration.waiting) registration.waiting.postMessage({type: "SKIP_WAITING"});
       })
@@ -627,7 +651,7 @@ async function refreshSession() {
 async function loadAuth() {
   try {
     state.authConfig = await api("/api/auth/config");
-    if (state.authConfig.configured && state.authConfig.mode !== "native" && window.supabase?.createClient) {
+    if (state.authConfig.configured && (state.authConfig.mode || "supabase") === "supabase" && window.supabase?.createClient) {
       state.supabaseClient = window.supabase.createClient(state.authConfig.supabase_url, state.authConfig.supabase_publishable_key);
       state.supabaseClient.auth.onAuthStateChange(() => refreshAccount());
     }
@@ -705,7 +729,7 @@ async function getAccessToken() {
 }
 
 async function loadNovels(force = false) {
-  if (!force && state.novels.length) return state.novels;
+  if (!PRIVATE_OWNER && !force && state.novels.length) return state.novels;
   const path = "/api/novels";
   if (!force) {
     const cached = readPublicCache(path);
@@ -724,6 +748,7 @@ async function loadNovels(force = false) {
 }
 
 async function cachedPublicApi(path, ttl = CACHE_TTL_MS) {
+  if (PRIVATE_OWNER) return api(path, {auth: false});
   const cached = state.cache.get(path);
   if (cached && Date.now() - cached.time < ttl) return cached.payload;
   if (cacheRequestMap.has(path)) return cacheRequestMap.get(path);
@@ -3727,7 +3752,7 @@ function renderPrivacySettings(pref) {
     <div class="studio-heading"><h2>Privacy</h2><span>Reading data and local state</span></div>
     <h3>Basic</h3>
     <div class="preview-grid">${radioToggle("saveLocalHistory", pref.saveLocalHistory, "Local recent history", "Remember recent novels and chapters on this device")}${radioToggle("syncAccountProgress", pref.syncAccountProgress, "Sync account progress", "Save reading position when signed in")}</div>
-    <details open><summary>Offline Reader</summary><p class="muted">Previously opened chapters may be kept in a private bounded browser cache for faster reopen and temporary offline reading.</p><div class="actions"><button id="clearReaderCache" type="button">Clear Offline Reader Cache</button></div></details>
+    ${PRIVATE_OWNER ? '<p class="muted">Private reading requires an active Tailscale connection.</p>' : `<details open><summary>Offline Reader</summary><p class="muted">Previously opened chapters may be kept in a private bounded browser cache for faster reopen and temporary offline reading.</p><div class="actions"><button id="clearReaderCache" type="button">Clear Offline Reader Cache</button></div></details>`}
     <details><summary>Advanced</summary><p class="muted">Reference text remains protected by role server-side. Secrets, tokens, provider bodies, and chapter text are not stored in settings preferences.</p></details>
   </section>`;
 }
@@ -3832,9 +3857,13 @@ function renderAccountSettings(intent = "") {
         <a class="button" href="#/settings/appearance">Personalization</a>
       </div>
       ${renderRecentAccountLinks()}
-      <div class="actions"><button id="signOutBtn" type="button">Sign Out</button>${state.admin ? `<button id="exitAdminBtn" type="button">Exit Admin Mode</button>` : `<a class="button" href="#/admin">Admin Login</a>`}</div>
+      <div class="actions">${PRIVATE_OWNER
+        ? `<button id="ownerAccountAdmin" type="button" aria-pressed="${state.admin}">Administrator mode</button>`
+        : `<button id="signOutBtn" type="button">Sign Out</button>${state.admin
+          ? '<button id="exitAdminBtn" type="button">Exit Admin Mode</button>' : '<a class="button" href="#/admin">Admin Login</a>'}`}</div>
     </section>`;
   }
+  if (PRIVATE_OWNER) return '<section class="panel"><h2>Private account</h2><p>Connect to Tailscale with the approved owner identity.</p></section>';
   const native = state.authConfig?.mode === "native";
   const configured = Boolean(state.authConfig?.configured && (native || state.supabaseClient));
   const title = native ? "Sign In" : intent === "signup" ? "Create Account" : intent === "forgot-password" || intent === "reset-password" ? "Reset Password" : "Sign In";
@@ -3888,6 +3917,11 @@ function renderRecentAccountLinks() {
 }
 
 function renderAdminGate(title) {
+  if (PRIVATE_OWNER) {
+    app.innerHTML = `<section class="login-panel"><h1>${escapeHtml(title)}</h1><button id="ownerAdminEnable" class="primary" type="button" aria-pressed="false">Enable administrator mode</button></section>`;
+    document.querySelector("#ownerAdminEnable").addEventListener("click", (event) => changeOwnerAdmin(true, event.currentTarget));
+    return;
+  }
   app.innerHTML = `<section class="login-panel"><h1>${escapeHtml(title)} Login</h1><p class="muted">Enter the server’s administrator password to continue.</p><form id="loginForm"><label>Password<input id="adminPassword" type="password" autocomplete="current-password" aria-describedby="adminLoginStatus"></label><p id="adminLoginStatus" class="field-error" role="status"></p><button class="primary">Login</button></form></section>`;
   document.querySelector("#loginForm").addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -3906,6 +3940,7 @@ function renderAdminGate(title) {
 }
 
 function adminNotice() {
+  if (PRIVATE_OWNER) return '<section class="panel"><h2>Administrator mode required</h2><a class="button" href="#/admin">Open Admin</a></section>';
   return `<section class="panel"><h2>Admin required</h2><p class="muted">Log in to manage data or run protected operations.</p><a class="button" href="#/admin">Admin Login</a></section>`;
 }
 
@@ -5019,6 +5054,9 @@ function bindAccountControls() {
   document.querySelector("#toggleAuthPassword")?.addEventListener("click", togglePasswordVisibility);
   document.querySelector("#signOutBtn")?.addEventListener("click", signOut);
   document.querySelector("#exitAdminBtn")?.addEventListener("click", exitAdminMode);
+  document.querySelector("#ownerAccountAdmin")?.addEventListener("click", (event) => {
+    changeOwnerAdmin(!state.admin, event.currentTarget);
+  });
 }
 
 async function authEmailPassword(mode) {
@@ -5117,7 +5155,26 @@ async function signOut() {
   toast("Signed out.");
 }
 
+async function changeOwnerAdmin(active, button) {
+  if (button) button.disabled = true;
+  try {
+    const result = await api("/api/owner/admin", {method: "PUT", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({active})});
+    state.admin = result.admin;
+    invalidateCache();
+    await refreshAccount();
+    await refreshSession();
+    await route();
+    toast(state.admin ? "Administrator mode enabled." : "Administrator mode disabled.");
+  } catch {
+    toast("Could not change administrator mode. Check your Tailscale connection.");
+  } finally {
+    if (button?.isConnected) button.disabled = false;
+  }
+}
+
 async function exitAdminMode() {
+  if (PRIVATE_OWNER) return changeOwnerAdmin(false);
   await api("/api/admin/logout", {method: "POST"});
   state.admin = false;
   await refreshSession();
@@ -5491,11 +5548,23 @@ window.addEventListener("DOMContentLoaded", async () => {
   applyBranding();
   history.scrollRestoration = "manual";
   registerServiceWorker();
+  if (PRIVATE_OWNER) {
+    for (const key of Object.keys(localStorage)) {
+      if (key.startsWith(PUBLIC_CACHE_PREFIX)) localStorage.removeItem(key);
+    }
+    if ("indexedDB" in window) indexedDB.deleteDatabase("iagt-reader-cache-v1");
+  }
   applyPreferences();
   bindShellControls();
   activeRouteKey = window.location.hash || "#/home";
-  route();
-  bootstrapSessionState();
+  if (PRIVATE_OWNER) {
+    await loadAuth();
+    await refreshSession();
+    route();
+  } else {
+    route();
+    bootstrapSessionState();
+  }
 });
 
 async function bootstrapSessionState() {

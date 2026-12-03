@@ -30,8 +30,8 @@ class AuthLimited(AuthDenied):
 
 def mode() -> str:
     value = os.getenv("IAGT_AUTH_MODE", "supabase")
-    if value not in {"supabase", "native"}:
-        raise RuntimeError("IAGT_AUTH_MODE must be native or supabase")
+    if value not in {"supabase", "native", "owner"}:
+        raise RuntimeError("IAGT_AUTH_MODE must be owner, native or supabase")
     return value
 
 

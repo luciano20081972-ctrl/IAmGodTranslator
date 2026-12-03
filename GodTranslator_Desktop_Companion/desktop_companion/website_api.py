@@ -16,6 +16,7 @@ from .packs import MAX_PACK_BYTES
 
 
 ADMIN_COOKIE = "gt_admin_session"
+OWNER_COOKIE = "__Host-iagt_owner_admin"
 
 
 class WebsiteError(RuntimeError):
@@ -44,15 +45,16 @@ class WebsiteClient:
         cookie = self._admin_cookie
         return cookie is not None and cookie.is_expired()
 
-    def login_admin(self, password: str) -> dict[str, Any]:
+    def login_admin(self, password: str | None) -> dict[str, Any]:
         if not self.base_url.startswith("https://"):
             raise WebsiteError("Administrator password sign-in requires a trusted HTTPS website URL.")
-        if not password:
+        if password == "":
             raise WebsiteError("Enter the website administrator password.")
         self.clear_session()
         try:
-            login = self._request("POST", "/api/admin/login", json={"password": password},
-                                  capture_admin_cookie=True)
+            login = (self._request("PUT", "/api/owner/admin", json={"active": True}, capture_owner_cookie=True)
+                     if password is None else self._request("POST", "/api/admin/login", json={"password": password},
+                                                            capture_admin_cookie=True))
         except WebsiteError as error:
             if error.status == 401:
                 raise WebsiteError("The website rejected the administrator password.", 401) from None
@@ -73,11 +75,14 @@ class WebsiteClient:
     def logout_admin(self) -> None:
         try:
             if self._admin_cookie is not None and self._admin_origin == self.base_url:
-                self._request("POST", "/api/admin/logout")
+                if self._admin_cookie.name == OWNER_COOKIE:
+                    self._request("PUT", "/api/owner/admin", json={"active": False})
+                else:
+                    self._request("POST", "/api/admin/logout")
         finally:
             self.clear_session()
 
-    def _request(self, method: str, path: str, *, capture_admin_cookie: bool = False, **options) -> dict[str, Any]:
+    def _request(self, method: str, path: str, *, capture_admin_cookie: bool = False, capture_owner_cookie: bool = False, **options) -> dict[str, Any]:
         origin = self.base_url
         endpoint = urlsplit(origin)
         if endpoint.scheme != "https" and endpoint.hostname not in {"localhost", "127.0.0.1", "::1"}:
@@ -85,10 +90,11 @@ class WebsiteClient:
         headers = {"Accept": "application/json"}
         if method.upper() not in {"GET", "HEAD", "OPTIONS"}:
             headers["Origin"] = f"{endpoint.scheme}://{endpoint.netloc}"
+            headers["X-IAGT-Owner-Intent"] = "1"
         cookies = {}
         cookie, token = self._admin_cookie, self.auth_token
         if cookie is not None and self._admin_origin == origin and endpoint.scheme == "https" and not cookie.is_expired():
-            cookies[ADMIN_COOKIE] = cookie.value
+            cookies[cookie.name] = cookie.value
         if token:
             headers["Authorization"] = f"Bearer {token}"
         try:
@@ -119,8 +125,9 @@ class WebsiteClient:
                     raise WebsiteError("Website did not return valid JSON.") from None
                 if not isinstance(result, dict):
                     raise WebsiteError("Website did not return a JSON object.")
-                if capture_admin_cookie:
-                    cookie = next((cookie for cookie in response.cookies if cookie.name == ADMIN_COOKIE
+                if capture_admin_cookie or capture_owner_cookie:
+                    expected_cookie = OWNER_COOKIE if capture_owner_cookie else ADMIN_COOKIE
+                    cookie = next((cookie for cookie in response.cookies if cookie.name == expected_cookie
                                    and cookie.value and not cookie.is_expired()), None)
                     if cookie is not None:
                         self._admin_cookie = cookie
