@@ -1,0 +1,35 @@
+# Overlay for the existing app/warm project. Apply only the witnessed serving service.
+x-local-library: &local-library
+  image: ${IAGT_LOCAL_IMAGE:?load and identify the reviewed local image}
+  entrypoint:
+    - /bin/sh
+    - -ec
+    - 'IFS= read -r DATABASE_URL < /run/secrets/iagt_database_url || test -n "$$DATABASE_URL"; test -n "$$DATABASE_URL"; export DATABASE_URL; exec "$$@"'
+    - iagt-start
+  # Confirm module, port, working directory and proxy-trust behavior against
+  # the qualified image and the existing ingress before approving the plan.
+  command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "${IAGT_INTERNAL_PORT:?record actual upstream port}"]
+  volumes:
+    - ${IAGT_LOCAL_DB_URL_FILE:?protected local DB URL file}:/run/secrets/iagt_database_url:ro
+    - ${IAGT_ADMIN_PASSWORD_FILE:?existing protected password file}:/run/secrets/admin_password:ro
+    - ${IAGT_ADMIN_SESSION_FILE:?existing protected session file}:/run/secrets/admin_session_secret:ro
+
+x-local-environment: &local-environment
+  DATABASE_URL: ""
+  ADMIN_PASSWORD: ""
+  ADMIN_SESSION_SECRET: ""
+  TRANSLATION_AUTOSTART: "false"
+  FORWARDED_ALLOW_IPS: ${IAGT_TRUSTED_PROXY_IPS:?pin the existing trusted Caddy peer addresses}
+  RENDER_GIT_COMMIT: "60d4c3dc0f6ef720107b2c2c0dbe79c034291197"
+
+services:
+  app:
+    <<: *local-library
+    environment:
+      <<: *local-environment
+      DB_SCHEMA: ${IAGT_LOCAL_SCHEMA:?use the verified local schema}
+  warm:
+    <<: *local-library
+    environment:
+      <<: *local-environment
+      DB_SCHEMA: ${IAGT_WARM_SCHEMA:?set the reviewed schema for warm}

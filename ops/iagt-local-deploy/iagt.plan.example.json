@@ -1,0 +1,56 @@
+{
+  "app": "iagt",
+  "release": "60d4c3dc0f6ef720107b2c2c0dbe79c034291197",
+  "ssh_target": "REPLACE",
+  "machine_sha256": "REPLACE",
+  "project": "REPLACE",
+  "services": [
+    "warm"
+  ],
+  "postgres": {
+    "container_id": "REPLACE",
+    "system_id": "REPLACE",
+    "database": "REPLACE",
+    "schema": "REPLACE",
+    "hostname": "REPLACE",
+    "port": 5432,
+    "inspection_password_file": null,
+    "app_role": "REPLACE_APPLICATION_LOGIN_ROLE"
+  },
+  "previous_ids": {
+    "warm": "REPLACE"
+  },
+  "minimum_memory_mib": 0,
+  "backup_receipt": "REPLACE",
+  "restore_receipt": "REPLACE",
+  "data_authority_receipt": "REPLACE",
+  "rollback_receipt": "REPLACE",
+  "image_receipt": "REPLACE",
+  "rollback_same_database_compatible": false,
+  "retire": [],
+  "reset_iagt_password": false,
+  "deploy": {
+    "directory": "/REPLACE",
+    "files": [
+      "/REPLACE"
+    ],
+    "env_file": null,
+    "config_sha256": "REPLACE",
+    "images": {
+      "warm": "sha256:f682d5ccbed11d304a2c06975e9a8975e786e6facccae406a12c2fc9f2c93276"
+    }
+  },
+  "rollback": {
+    "directory": "/REPLACE",
+    "files": [
+      "/REPLACE"
+    ],
+    "env_file": null,
+    "config_sha256": "REPLACE",
+    "images": {
+      "warm": "sha256:REPLACE"
+    }
+  },
+  "origin": "https://your-private-host.tailnet.ts.net",
+  "database_url_file": "/REPLACE_PROTECTED_DB_URL_FILE"
+}
