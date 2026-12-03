@@ -31,7 +31,8 @@ try:
 except ModuleNotFoundError:
     GZipMiddleware = None
 
-from app.db import Database, PLATFORM_BACKUP_TABLE_NAMES, model_pricing
+from app.db import Database, PLATFORM_BACKUP_TABLE_NAMES
+from app.translation_quality import NEW_MODELS, STANDARD_PRICES, build_prompt_payload, model_pricing, request_limits, token_cost
 from app.content_import import payload_from_uploads
 from app.acquisition import ExecutionStrategy, FixtureNovelAdapter, RateLimitPolicy
 from app.recovery import parse_uploads, recovery_request, recovery_diagnostic, reference_diagnostic
@@ -1153,11 +1154,15 @@ def create_coverage_translation_job(novel_id: str, payload: dict[str, Any] = Bod
     if not chapters:
         raise HTTPException(status_code=400, detail="no_ai_translation_required")
     settings = {**payload, "selection_mode": "specific", "chapters": ",".join(str(chapter) for chapter in chapters)}
-    job = database.create_translation_job(
-        novel_id,
-        chapters,
-        {**settings, "_selection_diagnostics": {"mode": "coverage-plan", "selected_count": len(chapters), "server_side_selection": True}},
-    )
+    try:
+        job = database.create_translation_job(
+            novel_id,
+            chapters,
+            {**settings, "only_untranslated": True,
+             "_selection_diagnostics": {"mode": "coverage-plan", "selected_count": len(chapters), "server_side_selection": True}},
+        )
+    except (LookupError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     audit_event(
         "english_coverage_translation_job_created",
         actor_role="admin",
@@ -1188,20 +1193,36 @@ def get_novel(request: Request, novel_id: str) -> dict[str, object]:
 
 @app.get("/api/models")
 def model_registry() -> dict[str, object]:
-    configured = [item.strip() for item in (os.getenv("OPENAI_MODEL_REGISTRY") or "gpt-4o-mini,gpt-4o").split(",") if item.strip()]
+    configured = (os.getenv("OPENAI_MODEL_REGISTRY") or "").split(",")
     models = []
-    for model in configured:
-        pricing = model_pricing(model)
-        models.append(
-            {
-                "id": model,
-                "display_name": model,
-                "description": "OpenAI model configured for controlled novel translation.",
-                "enabled": True,
-                "pricing": pricing if pricing else {"note": "Pricing not configured."},
-            }
-        )
+    for model in dict.fromkeys([*STANDARD_PRICES, *(item.strip() for item in configured if item.strip())]):
+        try:
+            pricing = model_pricing(model)
+        except ValueError:
+            pricing = None
+        models.append({"id": model, "display_name": model, "enabled": pricing is not None, "pricing": pricing})
     return {"ok": True, "models": models}
+
+
+@app.get("/api/translation/novels/{novel_id}/guidance")
+def get_translation_guidance(novel_id: str, _: None = Depends(require_translator)) -> dict[str, str]:
+    try:
+        return database.translation_guidance(novel_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.put("/api/translation/novels/{novel_id}/guidance")
+def update_translation_guidance(novel_id: str, payload: dict[str, Any] = Body(...),
+                                _: None = Depends(require_translator)) -> dict[str, str]:
+    try:
+        return database.save_translation_guidance(novel_id, payload.get("glossary"), payload.get("style_guide"))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/api/novels/{novel_id}/library")
@@ -1254,14 +1275,24 @@ def compare_chapter(novel_id: str, chapter_number: int, _: None = Depends(requir
 def translation_estimate(payload: dict[str, Any] = Body(...), _: None = Depends(require_translator)) -> dict[str, object]:
     novel_id = payload.get("novel_id") or default_novel_id()
     selection = translation_selection(novel_id, payload)
-    return database.estimate_translation(novel_id, selection["chapters"], {**payload, "_selection_diagnostics": selection["diagnostics"]})
+    try:
+        return database.estimate_translation(novel_id, selection["chapters"], {**payload, "_selection_diagnostics": selection["diagnostics"]})
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/translation/jobs")
 def create_translation_job(payload: dict[str, Any] = Body(...), _: None = Depends(require_translator)) -> dict[str, object]:
     novel_id = payload.get("novel_id") or default_novel_id()
     selection = translation_selection(novel_id, payload)
-    job = database.create_translation_job(novel_id, selection["chapters"], {**payload, "_selection_diagnostics": selection["diagnostics"]})
+    try:
+        job = database.create_translation_job(novel_id, selection["chapters"], {**payload, "_selection_diagnostics": selection["diagnostics"]})
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     audit_event(
         "translation_job_create",
         actor_role="translator",
@@ -1285,6 +1316,23 @@ def get_translation_job(job_id: str, _: None = Depends(require_translator)) -> d
     if job is None:
         raise HTTPException(status_code=404, detail="translation_job_not_found")
     return {"ok": True, "job": job}
+
+
+@app.get("/api/translation/jobs/{job_id}/editions")
+def list_job_editions(job_id: uuid.UUID, limit: int = Query(100, ge=1, le=100),
+                      offset: int = Query(0, ge=0), _: None = Depends(require_translator)) -> dict[str, Any]:
+    try:
+        return database.translation_job_editions(str(job_id), limit, offset)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/translation/jobs/{job_id}/editions/{chapter_number}")
+def review_job_edition(job_id: uuid.UUID, chapter_number: int, _: None = Depends(require_translator)) -> dict[str, Any]:
+    try:
+        return database.translation_job_edition(str(job_id), chapter_number)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @app.post("/api/translation/jobs/{job_id}/pause")
@@ -1931,14 +1979,16 @@ def store_platform_backup(raw: bytes, filename: str) -> dict[str, object]:
 
 def translation_selection(novel_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     selection_mode = str(payload.get("selection_mode") or "").lower()
+    if selection_mode == "entire-novel":
+        payload["only_untranslated"] = False
     only_untranslated = bool(payload.get("only_untranslated", True))
-    if payload.get("all_untranslated") or selection_mode == "all-untranslated":
+    if payload.get("all_untranslated") or selection_mode in {"all-untranslated", "entire-novel"}:
         chapters = database.all_untranslated_chapters(novel_id, limit=None, only_untranslated=only_untranslated)
         inventory = database.translation_inventory_summary(novel_id)
         return {
             "chapters": chapters,
             "diagnostics": {
-                "mode": "all-untranslated",
+                "mode": selection_mode if selection_mode == "entire-novel" else "all-untranslated",
                 "requested": "all",
                 "server_side_selection": True,
                 "selected_count": len(chapters),
@@ -2112,7 +2162,7 @@ def async_openai_client() -> Any:
     if _async_openai_client is None or _async_openai_key != api_key:
         from openai import AsyncOpenAI
 
-        _async_openai_client = AsyncOpenAI(api_key=api_key)
+        _async_openai_client = AsyncOpenAI(api_key=api_key, max_retries=0)
         _async_openai_key = api_key
     return _async_openai_client
 
@@ -2125,44 +2175,61 @@ def openai_client() -> Any:
     if _openai_client is None or _openai_key != api_key:
         from openai import OpenAI
 
-        _openai_client = OpenAI(api_key=api_key)
+        _openai_client = OpenAI(api_key=api_key, max_retries=0)
         _openai_key = api_key
     return _openai_client
 
 
-async def openai_translator_async(original: str, reference: str | None, settings: dict[str, Any]) -> dict[str, Any]:
+def translation_request(original: str, reference: str | None, settings: dict[str, Any]) -> tuple[dict, dict, dict]:
     model = settings.get("model") or os.getenv("OPENAI_MODEL") or "gpt-4o-mini"
-    prompt_started = time.perf_counter()
+    rates = settings.get("pricing") if settings.get("bounded_budget") else None
+    rates = rates or model_pricing(model)
     payload = build_prompt_payload(original, reference, settings)
-    prompt = payload["prompt"]
+    output_limit, reservation = request_limits(payload, rates)
+    reserved = settings.get("item_budget_reservation")
+    if reserved is not None and reservation > reserved:
+        raise ValueError("Source or reference grew beyond the chapter's budget reservation. Estimate a new job.")
+    request = {"model": model, "input": payload["prompt"], "max_output_tokens": output_limit,
+               "service_tier": "default", "store": False}
+    if model in NEW_MODELS:
+        request["reasoning"] = {"effort": "low"}
+    return request, rates, payload["metrics"]
+
+
+def translation_provider_result(response: Any, rates: dict[str, Any]) -> dict[str, Any]:
+    text = response.output_text
+    if getattr(response, "status", "completed") != "completed" or not text or not text.strip():
+        raise ValueError("Provider did not return a complete translated chapter.")
+    usage = getattr(response, "usage", None)
+    input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
+    output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
+    details = getattr(usage, "input_tokens_details", None)
+    cached = min(input_tokens, int(getattr(details, "cached_tokens", 0) or 0))
+    written = min(input_tokens - cached, int(getattr(details, "cache_write_tokens", 0) or 0))
+    cost = token_cost(input_tokens - cached - written, output_tokens, rates["input"], rates["output"])
+    cost += token_cost(cached, 0, rates["cached_input"], 0) + token_cost(written, 0, rates["cache_write"], 0)
+    return {"text": text, "input_tokens": input_tokens, "output_tokens": output_tokens, "actual_cost": round(cost, 8)}
+
+
+async def openai_translator_async(original: str, reference: str | None, settings: dict[str, Any]) -> dict[str, Any]:
+    prompt_started = time.perf_counter()
+    request, pricing, metrics = translation_request(original, reference, settings)
     prompt_build_seconds = time.perf_counter() - prompt_started
     provider_started_at = datetime.now(UTC).isoformat()
     provider_started = time.perf_counter()
     response = await asyncio.wait_for(
-        async_openai_client().responses.create(model=model, input=prompt),
+        async_openai_client().responses.create(**request),
         timeout=provider_timeout_seconds(settings),
     )
-    provider_wait_seconds = time.perf_counter() - provider_started
-    provider_finished_at = datetime.now(UTC).isoformat()
-    text = response.output_text
-    usage = getattr(response, "usage", None)
-    input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
-    output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
-    pricing = model_pricing(model)
-    actual_cost = (input_tokens / 1_000_000 * pricing["input"]) + (output_tokens / 1_000_000 * pricing["output"])
-    return {
-        "text": text,
-        "input_tokens": input_tokens,
-        "output_tokens": output_tokens,
-        "actual_cost": round(actual_cost, 8),
-        "metrics": {
-            **payload["metrics"],
-            "prompt_build_seconds": prompt_build_seconds,
-            "provider_wait_seconds": provider_wait_seconds,
-            "provider_started_at": provider_started_at,
-            "provider_finished_at": provider_finished_at,
-        },
+    result = translation_provider_result(response, pricing)
+    result["metrics"] = {
+        **metrics,
+        "prompt_build_seconds": prompt_build_seconds,
+        "provider_wait_seconds": time.perf_counter() - provider_started,
+        "provider_started_at": provider_started_at,
+        "provider_finished_at": datetime.now(UTC).isoformat(),
     }
+    return result
 
 
 def retryable_provider_error(exc: Exception) -> bool:
@@ -2198,73 +2265,12 @@ def compact_exception(exc: Exception) -> str:
 
 
 def openai_translator(original: str, reference: str | None, settings: dict[str, Any]) -> dict[str, Any]:
-    model = settings.get("model") or os.getenv("OPENAI_MODEL") or "gpt-4o-mini"
-    prompt = build_prompt(original, reference, settings)
-    response = openai_client().responses.create(model=model, input=prompt)
-    text = response.output_text
-    usage = getattr(response, "usage", None)
-    input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
-    output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
-    return {"text": text, "input_tokens": input_tokens, "output_tokens": output_tokens, "actual_cost": 0.0}
+    request, pricing, _ = translation_request(original, reference, settings)
+    return translation_provider_result(openai_client().responses.create(**request), pricing)
 
 
 def build_prompt(original: str, reference: str | None, settings: dict[str, Any]) -> str:
     return str(build_prompt_payload(original, reference, settings)["prompt"])
-
-
-def build_prompt_payload(original: str, reference: str | None, settings: dict[str, Any]) -> dict[str, Any]:
-    glossary = relevant_glossary(settings.get("glossary") or "", original) if settings.get("glossary") else ""
-    guidance = [
-        "Translate the Chinese source into natural professional English.",
-        "The Chinese original is the source of truth.",
-        "Preserve paragraphs and dialogue formatting.",
-        "Do not summarize, skip, or add events.",
-        "Return only the translated chapter text unless this job explicitly asks for notes.",
-    ]
-    if reference:
-        guidance.append("Use the reference translation only as style guidance when it helps; never translate the reference instead of the original.")
-    if settings.get("style_guide"):
-        guidance.append(f"Style guide: {settings['style_guide']}")
-    if glossary:
-        guidance.append(f"Glossary: {glossary}")
-    instructions = "\n".join(guidance)
-    prompt = "\n".join(guidance) + "\n\nChinese original:\n" + original
-    if reference:
-        prompt += "\n\nReference translation:\n" + reference
-    return {
-        "prompt": prompt,
-        "metrics": {
-            "prompt_instruction_tokens": estimate_text_tokens(instructions),
-            "prompt_original_tokens": estimate_text_tokens(original),
-            "prompt_reference_tokens": estimate_text_tokens(reference or ""),
-            "prompt_estimated_output_tokens": max(1, len(original or "") // 5),
-            "original_char_count": len(original or ""),
-            "reference_char_count": len(reference or ""),
-        },
-    }
-
-
-def estimate_text_tokens(value: str | None) -> int:
-    text = value or ""
-    return max(0, len(text) // 4)
-
-
-def relevant_glossary(glossary: str, original: str, max_lines: int = 80) -> str:
-    lines = [line.strip() for line in str(glossary or "").splitlines() if line.strip()]
-    if len(lines) <= max_lines:
-        return "\n".join(lines)
-    original_text = original or ""
-    required: list[str] = []
-    matched: list[str] = []
-    for line in lines:
-        lowered = line.lower()
-        if lowered.startswith(("!", "global:", "required:")):
-            required.append(line)
-            continue
-        term = line.split("=", 1)[0].split(":", 1)[0].strip()
-        if term and term in original_text:
-            matched.append(line)
-    return "\n".join((required + matched)[:max_lines])
 
 
 def slugify(value: str) -> str:
