@@ -83,6 +83,8 @@ class WebsiteClient:
         if endpoint.scheme != "https" and endpoint.hostname not in {"localhost", "127.0.0.1", "::1"}:
             raise WebsiteError("Use HTTPS for remote website connections.")
         headers = {"Accept": "application/json"}
+        if method.upper() not in {"GET", "HEAD", "OPTIONS"}:
+            headers["Origin"] = f"{endpoint.scheme}://{endpoint.netloc}"
         cookies = {}
         cookie, token = self._admin_cookie, self.auth_token
         if cookie is not None and self._admin_origin == origin and endpoint.scheme == "https" and not cookie.is_expired():
