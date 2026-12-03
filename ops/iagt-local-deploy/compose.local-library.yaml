@@ -4,7 +4,7 @@ x-local-library: &local-library
   entrypoint:
     - /bin/sh
     - -ec
-    - 'export DATABASE_URL="$$(cat /run/secrets/iagt_database_url)"; test -n "$$DATABASE_URL"; exec "$$@"'
+    - 'IFS= read -r DATABASE_URL < /run/secrets/iagt_database_url || test -n "$$DATABASE_URL"; test -n "$$DATABASE_URL"; export DATABASE_URL; exec "$$@"'
     - iagt-start
   # Confirm module, port, working directory and proxy-trust behavior against
   # the qualified image and the existing ingress before approving the plan.

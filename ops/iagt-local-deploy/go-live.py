@@ -18,7 +18,7 @@ IAGT = "60d4c3dc0f6ef720107b2c2c0dbe79c034291197"
 IMAGE_ID = "sha256:f682d5ccbed11d304a2c06975e9a8975e786e6facccae406a12c2fc9f2c93276"
 SECRETS = {name: "/srv/infra/secrets/iamgodtranslator-" + name.replace("_", "-")
            for name in ("admin_password", "admin_session_secret")}
-DATABASE_ENTRYPOINT = 'export DATABASE_URL="$(cat /run/secrets/iagt_database_url)"; test -n "$DATABASE_URL"; exec "$@"'
+DATABASE_ENTRYPOINT = 'IFS= read -r DATABASE_URL < /run/secrets/iagt_database_url || test -n "$DATABASE_URL"; test -n "$DATABASE_URL"; export DATABASE_URL; exec "$@"'
 DOCKER = ["docker", "--host", "unix:///var/run/docker.sock"]
 
 

@@ -101,8 +101,8 @@ def main():
                           f"main.ADMIN_PASSWORD_SECRET_FILE = {str(root / 'fixture-password')!r}\n"
                           f"main.ADMIN_SESSION_SECRET_FILE = {str(root / 'fixture-session')!r}\n"
                           "app = main.app\n")
-        environment = dict(os.environ, DATABASE_URL=app_url, TRANSLATION_AUTOSTART="false",
-                           PYTHONPATH=os.pathsep.join([str(root), str(APP)]))
+        environment = {**os.environ, "DATABASE_URL": app_url, "TRANSLATION_AUTOSTART": "false",
+                       "PYTHONPATH": os.pathsep.join([str(root), str(APP)])}
         for name in ("ADMIN_PASSWORD", "ADMIN_SESSION_SECRET"):
             environment.pop(name, None)
         # Uvicorn launcher targets the shallow fixture adapter.
