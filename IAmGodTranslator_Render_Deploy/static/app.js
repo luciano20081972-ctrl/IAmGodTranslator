@@ -3994,10 +3994,14 @@ async function loadJobEditions(jobId, offset = 0) {
           <p>Glossary ${escapeHtml(edition.metadata.glossary_version?.slice(0, 12) || "unrecorded")} · guidance ${escapeHtml(edition.metadata.guidance_version?.slice(0, 12) || "unrecorded")}</p>
           <details open><summary>New edition</summary><p class="edition-review-text">${escapeHtml(edition.text)}</p></details>
           ${edition.active.ok ? `<details><summary>Current active edition</summary><p class="edition-review-text">${escapeHtml(edition.active.text)}</p></details>` : "<p>No English edition is active for this chapter.</p>"}
-          ${edition.is_default ? "<p>This edition is active.</p>" : state.admin ? '<button id="activateJobEdition" type="button">Activate new edition</button>' : "<p>An administrator can activate this edition after review.</p>"}`;
-        comparison.querySelector("#activateJobEdition")?.addEventListener("click", async (event) => {
-          if (!window.confirm(`Activate the new English edition for chapter ${chapter}? The previous edition will remain available.`)) return;
-          event.currentTarget.disabled = true;
+          ${edition.is_default ? "<p>This edition is active.</p>" : state.admin ? `<label class="inline-check confirmation-check"><input id="approveJobEdition" type="checkbox"> Approve this edition for chapter ${chapter}. The previous edition will remain available.</label><button id="activateJobEdition" type="button" disabled>Activate new edition</button>` : "<p>An administrator can activate this edition after review.</p>"}`;
+        const approval = comparison.querySelector("#approveJobEdition");
+        const activate = comparison.querySelector("#activateJobEdition");
+        approval?.addEventListener("change", () => { activate.disabled = !approval.checked; });
+        activate?.addEventListener("click", async () => {
+          if (!approval.checked) return;
+          approval.disabled = true;
+          activate.disabled = true;
           try {
             await api(`/api/admin/content/editions/${encodeURIComponent(page.novel_id)}/${chapter}/default`, {
               method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({edition_key: edition.edition_key}),
@@ -4006,7 +4010,8 @@ async function loadJobEditions(jobId, offset = 0) {
             toast(`Chapter ${chapter} edition activated.`);
             loadJobEditions(jobId, offset);
           } catch (error) {
-            event.target.disabled = false;
+            approval.disabled = false;
+            activate.disabled = !approval.checked;
             toast(error.message);
           }
         });
