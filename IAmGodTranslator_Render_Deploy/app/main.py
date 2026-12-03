@@ -25,6 +25,7 @@ from typing import Any
 from fastapi import Body, Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 
 try:
     from starlette.middleware.gzip import GZipMiddleware
@@ -32,6 +33,7 @@ except ModuleNotFoundError:
     GZipMiddleware = None
 
 from app.db import Database, PLATFORM_BACKUP_TABLE_NAMES
+from app import native_auth
 from app.translation_quality import NEW_MODELS, STANDARD_PRICES, build_prompt_payload, model_pricing, request_limits, token_cost
 from app.content_import import payload_from_uploads
 from app.acquisition import ExecutionStrategy, FixtureNovelAdapter, RateLimitPolicy
@@ -239,7 +241,14 @@ class RequestUser:
 
 @app.on_event("startup")
 def startup() -> None:
+    native = native_auth.mode() == "native"
+    if native:
+        native_auth.origin()
+        if database.config.backend != "postgres":
+            raise RuntimeError("Native authentication requires PostgreSQL")
     database.initialize()
+    if native:
+        native_auth.initialize(database)
     database.mark_interrupted_jobs()
     translation_runner.start_existing()
 
@@ -281,8 +290,15 @@ def service_worker() -> Response:
 
 
 async def platform_cache_headers(request: Request, call_next: Any) -> Response:
-    response = await call_next(request)
     path = request.url.path
+    if (request.method not in {"GET", "HEAD", "OPTIONS"} and path.startswith("/api/")
+            and native_auth.mode() == "native"
+            and (path in {"/api/auth/login", "/api/auth/logout", "/api/admin/login", "/api/admin/logout"}
+                 or request.cookies.get(native_auth.cookie_name()) or request.cookies.get(SESSION_COOKIE))
+            and request.headers.get("origin") != native_auth.origin()):
+        return JSONResponse({"detail": "origin_not_allowed"}, status_code=403,
+                            headers={"Cache-Control": "no-store"})
+    response = await call_next(request)
     if path == "/healthz" or path.startswith("/api/") or path.startswith("/auth/"):
         response.headers.setdefault("Cache-Control", "no-store")
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -361,17 +377,23 @@ def admin_login(request: Request, response: Response, payload: dict[str, Any] = 
     expected = runtime_secret("ADMIN_PASSWORD", ADMIN_PASSWORD_SECRET_FILE)
     if not expected:
         raise HTTPException(status_code=503, detail="admin_password_not_configured")
+    local = native_auth.mode() == "native"
+    if local:
+        try:
+            native_auth.throttle(database, "admin-password", request.client.host if request.client else "unknown")
+        except native_auth.AuthLimited as error:
+            raise HTTPException(429, detail="authentication_temporarily_limited", headers={"Retry-After": "60"}) from error
     password = str(payload.get("password") or "")
-    if not hmac.compare_digest(password, expected):
+    if not hmac.compare_digest(password.encode("utf-8", "surrogatepass"), expected.encode()):
         raise HTTPException(status_code=401, detail="invalid_admin_password")
-    token = sign_session(int(time.time()))
+    token = native_auth.issue_admin(database, admin_session_secret(), SESSION_TTL_SECONDS) if local else sign_session(int(time.time()))
     if token is None:
         raise HTTPException(status_code=503, detail="admin_password_not_configured")
     response.set_cookie(
         SESSION_COOKIE,
         token,
         httponly=True,
-        secure=request.url.scheme == "https",
+        secure=native_auth.origin().startswith("https://") if local else request.url.scheme == "https",
         samesite="lax",
         max_age=SESSION_TTL_SECONDS,
     )
@@ -380,7 +402,9 @@ def admin_login(request: Request, response: Response, payload: dict[str, Any] = 
 
 
 @app.post("/api/admin/logout")
-def admin_logout(response: Response) -> dict[str, object]:
+def admin_logout(request: Request, response: Response) -> dict[str, object]:
+    if native_auth.mode() == "native":
+        native_auth.admin_session(database, request.cookies.get(SESSION_COOKIE), admin_session_secret(), revoke=True)
     response.delete_cookie(SESSION_COOKIE)
     return {"ok": True}
 
@@ -401,12 +425,16 @@ def admin_session(request: Request) -> dict[str, object]:
 
 @app.get("/api/auth/config")
 def auth_config() -> dict[str, object]:
+    if native_auth.mode() == "native":
+        return {"ok": True, "mode": "native", "configured": native_auth.enabled(),
+                "providers": {"email": native_auth.enabled(), "google": False}}
     url = os.getenv("SUPABASE_URL") or ""
     key = os.getenv("SUPABASE_PUBLISHABLE_KEY") or os.getenv("SUPABASE_ANON_KEY") or ""
     enabled = (os.getenv("AUTH_ENABLED") or "true").lower() not in {"0", "false", "no"}
     configured = bool(enabled and url and key)
     return {
         "ok": True,
+        "mode": "supabase",
         "configured": configured,
         "supabase_url": url if configured else "",
         "supabase_publishable_key": key if configured else "",
@@ -415,12 +443,56 @@ def auth_config() -> dict[str, object]:
     }
 
 
+@app.post("/api/auth/login")
+async def native_login(request: Request, response: Response) -> dict[str, bool]:
+    if native_auth.mode() != "native" or not native_auth.enabled():
+        raise HTTPException(404, detail="account_sign_in_unavailable")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(chunk) + len(body) > 4096:
+            raise HTTPException(413, detail="credentials_too_large")
+        body.extend(chunk)
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (ValueError, UnicodeError, RecursionError):
+        raise HTTPException(400, detail="invalid_credentials") from None
+    if (not isinstance(payload, dict) or set(payload) != {"login", "password"}
+            or not all(isinstance(payload[key], str) for key in payload)):
+        raise HTTPException(400, detail="invalid_credentials")
+    try:
+        token = await run_in_threadpool(native_auth.sign_in, database, payload["login"], payload["password"],
+                                        request.client.host if request.client else "unknown")
+    except native_auth.AuthLimited:
+        raise HTTPException(429, detail="authentication_temporarily_limited", headers={"Retry-After": "60"}) from None
+    except native_auth.AuthDenied:
+        raise HTTPException(401, detail="invalid_credentials") from None
+    except Exception:
+        LOGGER.error("Local account sign-in unavailable")
+        raise HTTPException(503, detail="account_sign_in_unavailable") from None
+    response.set_cookie(native_auth.cookie_name(), token, httponly=True, samesite="strict",
+                        secure=native_auth.origin().startswith("https://"), max_age=native_auth.SESSION_SECONDS)
+    return {"ok": True}
+
+
+@app.post("/api/auth/logout")
+def native_logout(request: Request, response: Response) -> dict[str, bool]:
+    if native_auth.mode() != "native":
+        raise HTTPException(404, detail="account_sign_in_unavailable")
+    name = native_auth.cookie_name()
+    native_auth.sign_out(database, request.cookies.get(name))
+    response.delete_cookie(name, secure=native_auth.origin().startswith("https://"), httponly=True, samesite="strict")
+    return {"ok": True}
+
+
 @app.get("/api/account/me")
 def account_me(request: Request) -> dict[str, object]:
     user = account_user(request)
     if not user:
         return {"ok": True, "authenticated": False, "role": "guest", "auth": auth_config()}
-    profile = database.ensure_user_profile(user.user_id, user.email, user.role, user.display_name, user.avatar_url)
+    if native_auth.mode() == "native":
+        profile = database.user_profile(user.user_id) or {}
+    else:
+        profile = database.ensure_user_profile(user.user_id, user.email, user.role, user.display_name, user.avatar_url)
     return {
         "ok": True,
         "authenticated": True,
@@ -570,13 +642,17 @@ def sign_session(timestamp: int) -> str | None:
 
 
 def session_signature(timestamp: int) -> str | None:
-    secret = (
-        runtime_secret("ADMIN_SESSION_SECRET", ADMIN_SESSION_SECRET_FILE)
-        or runtime_secret("ADMIN_PASSWORD", ADMIN_PASSWORD_SECRET_FILE)
-    )
+    secret = admin_session_secret()
     if not secret:
         return None
     return hmac.new(secret.encode("utf-8"), str(timestamp).encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def admin_session_secret() -> str:
+    return (
+        runtime_secret("ADMIN_SESSION_SECRET", ADMIN_SESSION_SECRET_FILE)
+        or runtime_secret("ADMIN_PASSWORD", ADMIN_PASSWORD_SECRET_FILE)
+    )
 
 
 def runtime_secret(env_name: str, file_path: str) -> str:
@@ -597,6 +673,16 @@ def current_user(request: Request) -> RequestUser | None:
 
 
 def account_user(request: Request) -> RequestUser | None:
+    if native_auth.mode() == "native":
+        if not native_auth.enabled():
+            return None
+        if not hasattr(request.state, "native_account"):
+            profile = native_auth.user(database, request.cookies.get(native_auth.cookie_name()))
+            request.state.native_account = RequestUser(
+                user_id=profile["user_id"], email=profile.get("email"), role=profile["role"],
+                display_name=profile.get("display_name"), avatar_url=profile.get("avatar_url"),
+            ) if profile else None
+        return request.state.native_account
     token = bearer_token(request)
     if token:
         supabase_user = validate_supabase_token(token)
@@ -706,6 +792,10 @@ def valid_admin_cookie(request: Request) -> bool:
     token = request.cookies.get(SESSION_COOKIE)
     if not token:
         return False
+    if native_auth.mode() == "native":
+        if not hasattr(request.state, "native_admin"):
+            request.state.native_admin = native_auth.admin_session(database, token, admin_session_secret())
+        return request.state.native_admin
     try:
         timestamp_text, signature = token.split(".", 1)
         timestamp = int(timestamp_text)
