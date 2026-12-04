@@ -112,6 +112,8 @@ jobs:
           }
           Write-Host 'Offline Windows setup, module import, local data preservation and tamper rejection passed.'
           Get-FileHash -LiteralPath $archive.FullName -Algorithm SHA256
+          # GitHub otherwise propagates the deliberately failing child's LastExitCode.
+          exit 0
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: iagt-desktop-windows-x64
