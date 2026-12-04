@@ -1,0 +1,104 @@
+name: IAGT Desktop delivery and owner ingress
+
+on:
+  pull_request:
+    branches: [codex/iagt-translation-launch-recovery]
+    paths: ['GodTranslator_Desktop_Companion/**', 'ops/iagt-desktop-update/**', 'IAmGodTranslator_Render_Deploy/tools/qa_private_owner_desktop.py', '.github/workflows/iagt-desktop-delivery.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  owner-ingress:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres@sha256:882236b897e39051d2368c5ccc6cda944904723506b2dfc97f2a8f5bc9afa382
+        env:
+          POSTGRES_DB: iagt_auth_fixture
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ['5432:5432']
+        options: --health-cmd 'pg_isready -U postgres -d iagt_auth_fixture' --health-interval 5s --health-timeout 4s --health-retries 20
+    env:
+      REVIEW_SHA: ${{ github.event.pull_request.head.sha }}
+      WEBSITE_SHA: ${{ github.event.pull_request.base.sha }}
+      IAGT_AUTH_FIXTURE_DSN: postgresql://postgres@127.0.0.1:5432/iagt_auth_fixture
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12.14'
+      - name: Validate locked Python fixture dependencies
+        run: |
+          python -m pip --isolated --disable-pip-version-check install --index-url https://pypi.org/simple --require-hashes --only-binary :all: -r .github/qualification/python-linux-x86_64-cp312.lock
+          python .github/qualification/check_dependencies.py
+      - name: Rehearse exact website and Desktop owner boundary
+        run: |
+          test "$(git rev-parse HEAD)" = "$REVIEW_SHA"
+          git rev-parse HEAD HEAD^{tree} "$WEBSITE_SHA" "$WEBSITE_SHA^{tree}"
+          git diff --exit-code "$WEBSITE_SHA" HEAD -- IAmGodTranslator_Render_Deploy/app IAmGodTranslator_Render_Deploy/static IAmGodTranslator_Render_Deploy/config IAmGodTranslator_Render_Deploy/templates
+          RENDER_GIT_COMMIT="$WEBSITE_SHA" python IAmGodTranslator_Render_Deploy/tools/qa_private_owner_desktop.py
+
+  windows-distribution:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      REVIEW_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12.14'
+          architecture: x64
+      - name: Build the versioned ZIP from its reviewed source
+        run: |
+          if ((git rev-parse HEAD) -cne $env:REVIEW_SHA) { throw 'Unexpected source revision' }
+          git rev-parse HEAD 'HEAD^{tree}'
+          python ops/iagt-desktop-update/build.py "$env:RUNNER_TEMP/out"
+          if ($LASTEXITCODE -ne 0) { throw 'Windows release build failed' }
+      - name: Install the package and ensure retained data is unmodified
+        run: |
+          $archive = Get-ChildItem "$env:RUNNER_TEMP/out" -Filter '*.zip' | Select-Object -First 1
+          $unpacked = Join-Path $env:RUNNER_TEMP 'unpacked'
+          Expand-Archive -LiteralPath $archive.FullName -DestinationPath $unpacked
+          $release = Get-ChildItem $unpacked -Directory | Select-Object -First 1
+          $installer = Join-Path $release.FullName 'Start-IagtDesktop.ps1'
+          $python = (Get-Command python -CommandType Application | Select-Object -First 1).Source
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'synthetic-local-appdata'
+          $data = Join-Path $env:LOCALAPPDATA 'GodTranslatorDesktop'
+          New-Item -ItemType Directory (Join-Path $data 'downloads') -Force | Out-Null
+          foreach ($name in @('settings.json','jobs.json','uploads.json','downloads/fixture.txt')) {
+            Set-Content -LiteralPath (Join-Path $data $name) -Value "Synthetic retained $name"
+          }
+          function Get-State {
+            Get-ChildItem -LiteralPath $data -File -Recurse | Sort-Object FullName | ForEach-Object { (Get-FileHash $_.FullName).Hash }
+          }
+          $before = (Get-State) -join ' '
+          & powershell.exe -NoProfile -File $installer -InstallOnly -Python $python
+          if ($LASTEXITCODE -ne 0 -or $before -cne ((Get-State) -join ' ')) { throw 'Offline install or local data preservation failed' }
+          $packagedApp = Join-Path $release.FullName 'app'
+          $exe = Join-Path $release.FullName '.venv/Scripts/python.exe'
+          Push-Location $packagedApp
+          try {
+            & $exe -c 'import desktop_companion.ui_app'
+            if ($LASTEXITCODE -ne 0) { throw 'Windows Companion import failed' }
+          } finally { Pop-Location }
+          Add-Content -LiteralPath (Join-Path $release.FullName 'START-HERE.md') -Value 'tamper control'
+          $tamperLog = Join-Path $env:RUNNER_TEMP 'tamper.log'
+          $bad = Start-Process -FilePath powershell.exe -ArgumentList @('-NoProfile','-File',('"' + $installer + '"'),'-VerifyOnly') -RedirectStandardError $tamperLog -Wait -NoNewWindow -PassThru
+          if ($bad.ExitCode -eq 0 -or !(Select-String -LiteralPath $tamperLog -SimpleMatch 'Package checksum differs')) { throw 'Tampered package was accepted' }
+          Write-Host 'Offline Windows setup, module import, local data preservation and tamper rejection passed.'
+          Get-FileHash -LiteralPath $archive.FullName -Algorithm SHA256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: iagt-desktop-windows-x64
+          path: ${{ runner.temp }}/out/*.zip
+          if-no-files-found: error

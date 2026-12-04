@@ -32,7 +32,7 @@ from desktop_companion.paths import app_paths
 from desktop_companion.recovery import load_recovery_request
 from desktop_companion.storage import CompanionStore, read_json
 from desktop_companion.sync import SyncManager
-from desktop_companion.ui_app import NAV_ITEMS, provider_value
+from desktop_companion.ui_app import DesktopCompanionApp, NAV_ITEMS, provider_value
 from desktop_companion.website_api import WebsiteClient
 
 
@@ -790,6 +790,42 @@ class DesktopCompanionFoundationTests(unittest.TestCase):
                 imported = sync.execute_upload(upload.id)
                 self.assertEqual(imported.status, "imported")
                 self.assertEqual(imported.result["summary"]["imported"], 2)
+
+    def test_download_pack_stays_with_its_recorded_website(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            paths = app_paths(Path(temp))
+            app = DesktopCompanionApp.__new__(DesktopCompanionApp)
+            app.paths = paths
+            app.store = CompanionStore(paths)
+            app.manager = JobManager(app.store, paths)
+            app.sync = SyncManager(app.store)
+            app.show_sync_center = lambda: None
+            previews = []
+            app.preview_and_execute_upload = previews.append
+            origin = "https://owner.fixture.ts.net:8444"
+            other = "https://owner.fixture.ts.net:9444"
+            pack = build_pack(FIXTURES / "chapters", paths.packs_dir, "fixture-novel", "Fixture Novel", "original")
+            job = app.manager.create_job("Fixture Novel", "https://en.wikisource.org/wiki/Synthetic_Work", [1, 2],
+                                         source_adapter="wikisource", website_url=origin)
+            job.packs_built = [str(pack.path)]
+            app.store.upsert_job(job)
+            app.sync.save_profile(other)
+            with self.assertRaisesRegex(ValueError, "different website"):
+                app.queue_pack_upload_for_job(job.id)
+            with patch("desktop_companion.ui_app.messagebox.showerror") as error:
+                app.queue_latest_pack_upload()
+                self.assertIn("different website", str(error.call_args))
+            self.assertEqual(previews, [])
+            self.assertEqual(app.store.uploads(), [])
+
+            app.sync.save_profile(origin)
+            app.queue_pack_upload_for_job(job.id)
+            self.assertEqual(app.sync.require_upload(previews[0]).website_url, origin)
+            app.sync.save_profile(other)
+            with patch.object(WebsiteClient, "preview_content_pack") as request:
+                with self.assertRaisesRegex(ValueError, "Website changed"):
+                    app.sync.preview_upload(previews[0])
+                request.assert_not_called()
 
     def test_connection_profile_tracks_sync_health_without_storing_password(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
