@@ -24,6 +24,10 @@ from app.translation_quality import (
 LOGGER = logging.getLogger(__name__)
 
 
+class TranslationLaunchConflict(ValueError):
+    pass
+
+
 def utc_now() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -525,6 +529,36 @@ class Database:
             "output_tokens": "INTEGER",
             "actual_cost": "REAL",
         }
+        import_item_columns = {
+            "target_content_type": "TEXT",
+            "edition_type": "TEXT",
+            "language": "TEXT",
+            "title": "TEXT",
+            "source_url": "TEXT",
+            "action": "TEXT",
+        }
+        for table, columns in (
+            ("novels", novel_columns),
+            ("chapters", chapter_columns),
+            ("import_job_items", import_item_columns),
+        ):
+            existing = self.columns(conn, table)
+            for column, definition in columns.items():
+                if column not in existing:
+                    conn.execute(f"ALTER TABLE {self.table(table)} ADD COLUMN {column} {definition}")
+        self._translation_queue_migrations(conn, apply=True)
+        progress = self.table("reading_progress")
+        if self.config.backend == "postgres":
+            conn.execute(f"ALTER TABLE {progress} ADD COLUMN IF NOT EXISTS locator_json TEXT")
+        elif "locator_json" not in self.columns(conn, "reading_progress"):
+            conn.execute(f"ALTER TABLE {progress} ADD COLUMN locator_json TEXT")
+        self._migrate_ai_text_to_english_editions(conn)
+
+    def prepare_translation_queue(self, *, apply: bool = False) -> dict[str, list[str]]:
+        with self.connect() as conn:
+            return self._translation_queue_migrations(conn, apply=apply)
+
+    def _translation_queue_migrations(self, conn: Any, *, apply: bool) -> dict[str, list[str]]:
         job_columns = {
             "current_chapter": "INTEGER",
             "error": "TEXT",
@@ -560,31 +594,22 @@ class Database:
             "prompt_reference_tokens": "INTEGER",
             "prompt_estimated_output_tokens": "INTEGER",
         }
-        import_item_columns = {
-            "target_content_type": "TEXT",
-            "edition_type": "TEXT",
-            "language": "TEXT",
-            "title": "TEXT",
-            "source_url": "TEXT",
-            "action": "TEXT",
-        }
+        missing = {}
         for table, columns in (
-            ("novels", novel_columns),
-            ("chapters", chapter_columns),
             ("translation_jobs", job_columns),
             ("translation_job_items", item_columns),
-            ("import_job_items", import_item_columns),
         ):
             existing = self.columns(conn, table)
+            if not existing:
+                raise LookupError(f"Missing translation queue table: {table}")
+            missing[table] = []
             for column, definition in columns.items():
                 if column not in existing:
-                    conn.execute(f"ALTER TABLE {self.table(table)} ADD COLUMN {column} {definition}")
-        progress = self.table("reading_progress")
-        if self.config.backend == "postgres":
-            conn.execute(f"ALTER TABLE {progress} ADD COLUMN IF NOT EXISTS locator_json TEXT")
-        elif "locator_json" not in self.columns(conn, "reading_progress"):
-            conn.execute(f"ALTER TABLE {progress} ADD COLUMN locator_json TEXT")
-        self._migrate_ai_text_to_english_editions(conn)
+                    missing[table].append(column)
+                    if apply:
+                        guard = " IF NOT EXISTS" if self.config.backend == "postgres" else ""
+                        conn.execute(f"ALTER TABLE {self.table(table)} ADD COLUMN{guard} {column} {definition}")
+        return missing
 
     def _ensure_postgres_timestamp_helpers(self, conn: Any) -> None:
         if self.config.backend != "postgres":
@@ -2026,20 +2051,53 @@ class Database:
             "items": rows,
         }
 
-    def create_translation_job(self, novel_id: str, chapters: list[int], settings: dict[str, Any]) -> dict[str, Any]:
+    def create_translation_job(self, novel_id: str, chapters: list[int], settings: dict[str, Any], *,
+                               validate_launch: bool = False) -> dict[str, Any]:
         settings = normalized_translation_settings(settings)
+        launch_id = settings.pop("launch_id", None)
+        settings.pop("_launch_fingerprint", None)
+        job_id = str(uuid.uuid4())
+        if validate_launch and launch_id is not None:
+            try:
+                job_id = str(uuid.UUID(launch_id))
+            except (ValueError, TypeError, AttributeError) as exc:
+                raise ValueError("Invalid translation launch identifier.") from exc
+            request_settings = {key: value for key, value in settings.items() if key != "_selection_diagnostics"}
+            settings["_launch_fingerprint"] = hashlib.sha256(
+                json.dumps(request_settings, sort_keys=True).encode()
+            ).hexdigest()
         profile = self.translation_guidance(novel_id)
         settings.update(guidance_snapshot(settings.get("glossary", profile["glossary"]), settings.get("style_guide", profile["style_guide"])))
         estimate = self.estimate_translation(novel_id, chapters, settings)
         eligible = [row for row in estimate["items"] if row["eligible"]]
         batch_size = int(settings.get("batch_size") or len(eligible) or 0)
-        if batch_size > 0:
-            eligible = eligible[:batch_size]
         now = utc_now()
-        job_id = str(uuid.uuid4())
         model = estimate["model"]
         settings.update(model=model, pricing=model_pricing(model), bounded_budget=True)
         with self.connect() as conn:
+            if validate_launch:
+                self._lock_translation_launch(conn, novel_id)
+                if launch_id is not None:
+                    existing = self._translation_job(conn, job_id)
+                    if existing is not None:
+                        if (existing["novel_id"] != novel_id
+                                or existing["settings"].get("_launch_fingerprint") != settings["_launch_fingerprint"]):
+                            raise TranslationLaunchConflict("This launch identifier was already used for another request.")
+                        return existing
+                if not eligible:
+                    raise ValueError("No eligible chapters with Original text were selected.")
+                if not estimate["within_budget"]:
+                    raise ValueError("The estimated reservation exceeds the total or per-chapter budget.")
+                placeholders = ",".join("?" for _ in eligible)
+                overlap = conn.execute(f"""
+                    SELECT 1 FROM {self.table('translation_job_items')} AS item
+                    JOIN {self.table('translation_jobs')} AS job ON job.id = item.job_id
+                    WHERE job.novel_id = ? AND job.status IN ('queued', 'running', 'paused')
+                        AND item.chapter_number IN ({placeholders})
+                    LIMIT 1
+                """, (novel_id, *(row["chapter_number"] for row in eligible))).fetchone()
+                if overlap:
+                    raise TranslationLaunchConflict("A queued, running or paused job already includes a selected chapter.")
             conn.execute(
                 f"""
                 INSERT INTO {self.table('translation_jobs')} (
@@ -2076,11 +2134,21 @@ class Database:
                         estimated_cost, model, created_at, updated_at
                     )
                     VALUES (?, ?, ?, 'pending', 0, ?, ?, ?, ?)
-                    ON CONFLICT(job_id, chapter_number) DO NOTHING
                     """,
                     (job_id, novel_id, row["chapter_number"], row["budget_reservation"], model, now, now),
                 )
-        return self.translation_job(job_id) or {"id": job_id}
+            job = self._translation_job(conn, job_id)
+            if job is None:
+                raise RuntimeError("The inserted translation job could not be read")
+            return job
+
+    def _lock_translation_launch(self, conn: Any, novel_id: str) -> None:
+        if self.config.backend == "postgres":
+            novel = conn.execute(f"SELECT id FROM {self.table('novels')} WHERE id = ? FOR UPDATE", (novel_id,)).fetchone()
+            if novel is None:
+                raise LookupError("novel_not_found")
+        else:
+            conn.execute("BEGIN IMMEDIATE")
 
     def translation_jobs(self, novel_id: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
         where = ""
@@ -2118,28 +2186,30 @@ class Database:
 
     def translation_job(self, job_id: str) -> dict[str, Any] | None:
         with self.connect() as conn:
-            job = conn.execute(f"SELECT * FROM {self.table('translation_jobs')} WHERE id = ?", (job_id,)).fetchone()
-            if job is None:
-                return None
-            items = conn.execute(
-                f"""
-                SELECT chapter_number, status, attempts, estimated_cost, actual_cost, error, failure_category, model,
-                    input_tokens, output_tokens, started_at, finished_at,
-                    worker_id, claimed_at, heartbeat_at, lease_expires_at,
-                    provider_started_at, provider_finished_at,
-                    queue_wait_seconds, claim_duration_seconds, chapter_load_seconds,
-                    prompt_build_seconds, provider_wait_seconds, save_duration_seconds,
-                    total_duration_seconds, retry_delay_seconds,
-                    original_char_count, reference_char_count,
-                    prompt_instruction_tokens, prompt_original_tokens, prompt_reference_tokens,
-                    prompt_estimated_output_tokens
-                FROM {self.table('translation_job_items')}
-                WHERE job_id = ?
-                ORDER BY chapter_number
-                LIMIT 500
-                """,
-                (job_id,),
-            ).fetchall()
+            return self._translation_job(conn, job_id)
+
+    def _translation_job(self, conn: Any, job_id: str) -> dict[str, Any] | None:
+        job = conn.execute(f"SELECT * FROM {self.table('translation_jobs')} WHERE id = ?", (job_id,)).fetchone()
+        if job is None:
+            return None
+        items = conn.execute(
+            f"""
+            SELECT chapter_number, status, attempts, estimated_cost, actual_cost, error, failure_category, model,
+                input_tokens, output_tokens, started_at, finished_at,
+                worker_id, claimed_at, heartbeat_at, lease_expires_at,
+                provider_started_at, provider_finished_at,
+                queue_wait_seconds, claim_duration_seconds, chapter_load_seconds, prompt_build_seconds,
+                provider_wait_seconds, save_duration_seconds, total_duration_seconds, retry_delay_seconds,
+                original_char_count, reference_char_count,
+                prompt_instruction_tokens, prompt_original_tokens, prompt_reference_tokens,
+                prompt_estimated_output_tokens
+            FROM {self.table('translation_job_items')}
+            WHERE job_id = ?
+            ORDER BY chapter_number
+            LIMIT 500
+            """,
+            (job_id,),
+        ).fetchall()
         payload = public_job_row(job)
         payload["items"] = [dict(row) for row in items]
         payload["activity"] = job_activity(payload["items"])
@@ -4502,7 +4572,10 @@ def normalized_translation_settings(settings: dict[str, Any]) -> dict[str, Any]:
     payload["retry_count"] = max(0, min(5, retry_count))
     payload["provider_timeout_seconds"] = max(30, min(600, optional_int(payload.get("provider_timeout_seconds")) or preset_config["timeout_seconds"]))
     batch_size = optional_int(payload.get("batch_size"))
-    payload["batch_size"] = max(1, min(5000, batch_size)) if (mode == "advanced" or preset == "custom") and batch_size else None
+    explicit_selection = str(payload.get("selection_mode") or "").lower() in {"specific", "entire-novel"}
+    payload["batch_size"] = (max(1, min(5000, batch_size))
+                             if not explicit_selection and (mode == "advanced" or preset == "custom") and batch_size
+                             else None)
     payload["priority"] = "high" if str(payload.get("priority") or "normal").lower() == "high" else "normal"
     payload["use_reference"] = bool(payload.get("use_reference", True))
     payload["only_untranslated"] = bool(payload.get("only_untranslated", True))

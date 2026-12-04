@@ -776,6 +776,7 @@ def main() -> None:
         "edge": f"gt_rc2_edge_{run_id}",
         "locator": f"gt_rc2_locator_{run_id}",
         "quality": f"gt_rc2_quality_{run_id}",
+        "launch": f"gt_rc2_launch_{run_id}",
     }
     results: dict[str, Any] = {
         "postgres_version": version,
@@ -806,11 +807,15 @@ def main() -> None:
         assert_upgrade_rollback(locator_db)
         results["reading_locator_migration_and_rollback"] = "passed"
         qa_notice("reading locator migration and rollback passed")
-        from qa_translation_quality import check_store
+        from qa_translation_quality import check_launch_recovery, check_store
         quality_db = db_for(schemas["quality"])
         quality_db.initialize()
         results["translation_quality"] = check_store(quality_db)
         qa_notice("translation quality passed")
+        launch_db = db_for(schemas["launch"])
+        launch_db.initialize()
+        results["translation_launch_recovery"] = check_launch_recovery(launch_db)
+        qa_notice("translation launch recovery passed")
         qa_notice("authorization start")
         results["authorization"] = auth_matrix(schemas["edge"])
         qa_notice("authorization passed")

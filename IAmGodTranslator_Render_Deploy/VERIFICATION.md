@@ -33,6 +33,14 @@ python -m unittest discover -s tools -p test_verify_release.py -v
 
 This workflow covers local engineering verification. PostgreSQL release gates, live credentials or providers, production connectivity, and formal release acceptance require their own authorized workflows. Existing historical QA reports remain the record for their original source revisions.
 
+## Translation launch after restoring PostgreSQL
+
+Owner mode deliberately skips general application initialization to avoid rewriting restored library data. An older restore can therefore estimate translation costs while its queue is missing additive columns such as `translation_jobs.settings_json`. The launch API reports an incompatible PostgreSQL schema as JSON with HTTP 503. A failed launch rolls back both the job and its items.
+
+Use the existing approved database configuration with `DATABASE_URL` set to the protected connection string and `DB_SCHEMA` set explicitly. Run `python tools/prepare_translation_queue.py` to check the two queue tables without changing them. Exit 2 lists missing columns. Rehearse the correction on a restored copy first. Only after separate database-change approval, run the same tool with `--apply` as a role authorized to alter the existing tables and rerun the read-only check. The tool reuses the normal additive queue column definitions and leaves library, editions, account and reading records untouched. An ordinary application launch does not run this operator command.
+
+The regression and PostgreSQL profiles exercise launches with a 500-chapter selection from 908 synthetic English chapters, budget and duplicate conflicts, atomic rollback, and the Responses request and review edition using a mocked provider.
+
 ## Frontend identity
 
 From the website directory run `python tools/frontend_build.py` to verify the checkout. After intentionally changing a shell input, run `python tools/frontend_build.py --write`, review the generated diff, and rerun verification. Generation uses Python's standard library and local files. The regression profile includes this check, its mutation tests, registry validation, and browser checks for both unavailable and altered SDK bytes.
