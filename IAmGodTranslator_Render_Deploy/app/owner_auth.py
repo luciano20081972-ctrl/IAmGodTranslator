@@ -68,7 +68,8 @@ def admissible(request, owner: Owner) -> bool:
     if request.scope.get(PEER_EXTENSION) is not True:
         return False
     headers = request.headers
-    expected = {"host": owner.host, "x-forwarded-host": owner.host,
+    # Serve's Unix proxy sends Host: localhost and forwards the public authority separately.
+    expected = {"host": "localhost", "x-forwarded-host": owner.host,
                 "x-forwarded-proto": "https", "tailscale-user-login": owner.login}
     if (any(headers.getlist(key) != [value] for key, value in expected.items())
             or "tailscale-funnel-request" in headers

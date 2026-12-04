@@ -47,9 +47,9 @@ def proxy(directory):
     class Proxy(http.server.BaseHTTPRequestHandler):
         def forward(self):
             case = self.headers.get("X-Fixture-Case")
-            host = f"{HOST}:{self.server.server_port}"
             identity = "visitor@example.invalid" if case in {"visitor", "spoofed"} else LOGIN
-            entries = {"Host": host, "X-Forwarded-Host": host, "X-Forwarded-Proto": "https",
+            # Tailscale Serve uses http://localhost for Unix socket requests.
+            entries = {"Host": "localhost", "X-Forwarded-Host": self.headers["Host"], "X-Forwarded-Proto": "https",
                        "X-Forwarded-For": "100.101.102.103", "Tailscale-User-Login": identity}
             if case in {"missing", "tagged"}:
                 entries.pop("Tailscale-User-Login")
@@ -57,8 +57,16 @@ def proxy(directory):
                 entries["Tailscale-Funnel-Request"] = "?1"
             if case == "insecure":
                 entries["X-Forwarded-Proto"] = "http"
-            if case == "wrong-host":
+            if case == "wrong-backend-host":
+                entries["Host"] = "alternate.invalid"
+            if case == "backend-host-with-port":
+                entries["Host"] = "localhost:8444"
+            if case == "external-backend-host":
+                entries["Host"] = self.headers["Host"]
+            if case == "wrong-forwarded-host":
                 entries["X-Forwarded-Host"] = "alternate.invalid"
+            if case == "wrong-forwarded-port":
+                entries["X-Forwarded-Host"] = HOST if self.headers["Host"].endswith(":8444") else f"{HOST}:8444"
             if case == "alternate":
                 entries["X-Forwarded-For"] = "192.168.0.18"
             if case == "underscore":
@@ -70,6 +78,10 @@ def proxy(directory):
                     connection.putheader(key, value)
                 if case == "ambiguous":
                     connection.putheader("Tailscale-User-Login", LOGIN)
+                if case == "duplicate-forwarded-host":
+                    connection.putheader("X-Forwarded-Host", entries["X-Forwarded-Host"])
+                if case == "duplicate-backend-host":
+                    connection.putheader("Host", entries["Host"])
                 for header in ("Origin", "X-IAGT-Owner-Intent", "Content-Type", "Cookie", "Authorization"):
                     for value in self.headers.get_all(header, []):
                         connection.putheader(header, value)
@@ -101,18 +113,29 @@ def proxy(directory):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(directory / "cert.pem", directory / "key.pem")
     server.socket = context.wrap_socket(server.socket, server_side=True)
-    (directory / "port").write_text(str(server.server_port))
+    port_file = directory / "port.tmp"
+    port_file.write_text(str(server.server_port))
+    port_file.replace(directory / "port")
     server.serve_forever()
 
 
-def wait_for(process, path):
+def wait_for(process, ready):
     for _ in range(150):
         if process.poll() is not None:
             raise RuntimeError(f"Fixture process stopped with {process.returncode}")
-        if path.exists():
+        if ready():
             return
         time.sleep(0.05)
     raise RuntimeError("Fixture startup timed out")
+
+
+def listening(path):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        try:
+            probe.connect(str(path))
+        except (FileNotFoundError, ConnectionRefusedError):
+            return False
+    return True
 
 
 def fingerprint(db):
@@ -127,9 +150,10 @@ def fingerprint(db):
 
 def api_tests(directory, port, origin, user_id, db):
     origin_header = {"Origin":origin,"X-IAGT-Owner-Intent":"1"}
-    # Curl resolves the fixture domain while verifying the fixture TLS certificate.
+    external_port = urlsplit(origin).port or 443
+    # Keep the public authority while connecting to an unprivileged fixture port.
     def call(path, method="GET", *, headers=None, body=None):
-        args = ["curl","--silent","--show-error","--noproxy","*","--resolve",f"{HOST}:{port}:127.0.0.1",
+        args = ["curl","--silent","--show-error","--noproxy","*","--connect-to",f"{HOST}:{external_port}:127.0.0.1:{port}",
                 "--cacert",str(directory/"cert.pem"),"-i","-X",method,origin+path]
         for key,value in (headers or {}).items():
             args.extend(("-H",f"{key}: {value}"))
@@ -139,13 +163,20 @@ def api_tests(directory, port, origin, user_id, db):
         headers_out, _, payload=out.partition("\r\n\r\n")
         return int(headers_out.split()[1]), headers_out, payload
 
-    for case in ("visitor","spoofed","tagged","missing","ambiguous","underscore","funnel","insecure","wrong-host","alternate"):
+    status, _, payload = call("/api/desktop/health")
+    assert status == 200, f"Serve Unix health on HTTPS port {external_port} returned {status}: {payload}"
+    assert json.loads(payload)["ok"] is True
+    for case in ("visitor","spoofed","tagged","missing","ambiguous","underscore","funnel","insecure","alternate",
+                 "wrong-backend-host","backend-host-with-port","external-backend-host","wrong-forwarded-host",
+                 "wrong-forwarded-port","duplicate-forwarded-host"):
         supplied={"X-Fixture-Case":case, "Tailscale-User-Login":LOGIN}
         assert call("/api/novels",headers=supplied)[0] == 403, case
         assert call("/static/app.js",headers=supplied)[0] == 403, case
+    # h11 rejects multiple Host fields before the request reaches the application.
+    assert call("/api/desktop/health", headers={"X-Fixture-Case":"duplicate-backend-host"})[0] == 400
     bare=UnixHTTP(str(directory/"socket"/"app.sock"))
     try:
-        bare.request("GET","/api/novels",headers={"Host":urlsplit(origin).netloc,"Tailscale-User-Login":LOGIN,
+        bare.request("GET","/api/novels",headers={"Host":"localhost","Tailscale-User-Login":LOGIN,
                      "X-Forwarded-Host":urlsplit(origin).netloc, "X-Forwarded-For":"100.101.102.103","X-Forwarded-Proto":"https"})
         bare.getresponse()
     except (ConnectionResetError, BrokenPipeError, http.client.RemoteDisconnected):
@@ -180,12 +211,13 @@ def api_tests(directory, port, origin, user_id, db):
         connection.execute(f"UPDATE {db.table('owner_admin_sessions')} SET expires_at = 0")
     assert call("/api/admin/users",headers={"Cookie":cookie})[0]==401
     assert call("/api/novels/owner-fixture/chapters/1/reference")[0]==401
-    print("PASS owner identity, socket peer, forwarded HTTPS, alternate proxy, spoofing, CSRF, admin revocation, expiry and legacy/native denial")
+    print(f"PASS Serve Unix health on HTTPS port {external_port}, exact and unique authorities, owner identity, "
+          "socket peer, alternate proxy, spoofing, CSRF, admin revocation, expiry and legacy/native denial")
 
 
-def browsers(origin, chromium):
+def browsers(origin, port, chromium):
     with sync_playwright() as manager, manager.chromium.launch(executable_path=chromium, args=[
-        "--no-sandbox","--no-proxy-server",f"--host-resolver-rules=MAP {HOST} 127.0.0.1",
+        "--no-sandbox","--no-proxy-server",f"--host-resolver-rules=MAP {HOST} 127.0.0.1:{port}",
     ]) as browser:
         for width in (1280,390):
             with browser.new_context(viewport={"width":width,"height":850},ignore_https_errors=True) as context:
@@ -216,7 +248,7 @@ def browsers(origin, chromium):
                 expect(page.get_by_text("Prior translation fixture", exact=False).first).to_be_visible()
                 assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
                 assert not outside and not errors
-    print("PASS 1280px and 390px HTTPS Chromium, zero password fields, keyboard elevation, reload, exit and unboxed Reader path")
+    print(f"PASS 1280px and 390px Chromium at {origin}, zero password fields, keyboard elevation, reload, exit and unboxed Reader path")
 
 
 def run():
@@ -247,11 +279,12 @@ def run():
             subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","1","-subj",f"/CN={HOST}",
                             "-addext",f"subjectAltName=DNS:{HOST}","-keyout",str(root/"key.pem"),"-out",str(root/"cert.pem")],
                            check=True,capture_output=True)
-            with fixture_process(root, allow, schema, url) as (port, origin):
-                api_tests(root,port,origin,user_id,db)
-                browsers(origin,os.environ["IAGT_AUTH_FIXTURE_CHROMIUM"])
-                assert db.translation_job(str(pending["id"]))["status"]=="queued"
-                assert fingerprint(db)==before
+            for origin in (f"https://{HOST}", f"https://{HOST}:8444"):
+                with fixture_process(root, allow, schema, url, origin) as port:
+                    api_tests(root,port,origin,user_id,db)
+                    browsers(origin,port,os.environ["IAGT_AUTH_FIXTURE_CHROMIUM"])
+                    assert db.translation_job(str(pending["id"]))["status"]=="queued"
+                    assert fingerprint(db)==before
     finally:
         with psycopg.connect(url,autocommit=True) as connection:
             connection.execute(f'DROP SCHEMA "{schema}" CASCADE')
@@ -259,13 +292,14 @@ def run():
 
 
 @contextmanager
-def fixture_process(root, allow, schema, url):
+def fixture_process(root, allow, schema, url, origin):
+    port_file=root/"port"
+    port_file.unlink(missing_ok=True)
     child=subprocess.Popen([sys.executable,__file__,"--proxy",str(root)],cwd=ROOT)
     app=None
     try:
-        wait_for(child,root/"port")
-        port=int((root/"port").read_text())
-        origin=f"https://{HOST}:{port}"
+        wait_for(child,port_file.exists)
+        port=int(port_file.read_text())
         env={**os.environ,"DATABASE_URL":url,"DB_SCHEMA":schema,"IAGT_AUTH_MODE":"owner","AUTH_ENABLED":"true",
              "TRANSLATION_AUTOSTART":"false","IAGT_OWNER_ORIGIN":origin,"IAGT_OWNER_ALLOWLIST":str(allow),
              "IAGT_OWNER_SOCKET":str(root/"socket"/"app.sock"),"IAGT_SERVE_PID":str(child.pid),
@@ -273,8 +307,8 @@ def fixture_process(root, allow, schema, url):
         with tempfile.TemporaryFile() as log:
             app=subprocess.Popen([sys.executable,"-m","app.owner_server"],env=env,cwd=ROOT,stdout=log,stderr=log)
             try:
-                wait_for(app,root/"socket"/"app.sock")
-                yield port,origin
+                wait_for(app,lambda: listening(root/"socket"/"app.sock"))
+                yield port
             except BaseException:
                 log.seek(0)
                 sys.stderr.write(log.read().decode(errors="replace"))
