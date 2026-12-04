@@ -64,6 +64,8 @@ jobs:
         run: |
           if ((git rev-parse HEAD) -cne $env:REVIEW_SHA) { throw 'Unexpected source revision' }
           git rev-parse HEAD 'HEAD^{tree}'
+          python -m unittest discover -s ops/iagt-desktop-update -p test_build.py -v
+          if ($LASTEXITCODE -ne 0) { throw 'Desktop packaging regression tests failed' }
           python ops/iagt-desktop-update/build.py "$env:RUNNER_TEMP/out"
           if ($LASTEXITCODE -ne 0) { throw 'Windows release build failed' }
       - name: Install the package and ensure retained data is unmodified
@@ -76,12 +78,16 @@ jobs:
           $python = (Get-Command python -CommandType Application | Select-Object -First 1).Source
           $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'synthetic-local-appdata'
           $data = Join-Path $env:LOCALAPPDATA 'GodTranslatorDesktop'
-          New-Item -ItemType Directory (Join-Path $data 'downloads') -Force | Out-Null
-          foreach ($name in @('settings.json','jobs.json','uploads.json','downloads/fixture.txt')) {
+          foreach ($dir in @('downloads','browser_profiles')) {
+            New-Item -ItemType Directory (Join-Path $data $dir) -Force | Out-Null
+          }
+          foreach ($name in @('settings.json','jobs.json','uploads.json','connection_profiles.json','downloads/fixture.txt','browser_profiles/fixture.txt')) {
             Set-Content -LiteralPath (Join-Path $data $name) -Value "Synthetic retained $name"
           }
           function Get-State {
-            Get-ChildItem -LiteralPath $data -File -Recurse | Sort-Object FullName | ForEach-Object { (Get-FileHash $_.FullName).Hash }
+            Get-ChildItem -LiteralPath $data -File -Recurse | Sort-Object FullName | ForEach-Object {
+              $_.FullName + ' ' + (Get-FileHash -LiteralPath $_.FullName).Hash
+            }
           }
           $before = (Get-State) -join ' '
           & powershell.exe -NoProfile -File $installer -InstallOnly -Python $python

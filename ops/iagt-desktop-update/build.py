@@ -1,6 +1,7 @@
 """Build the exact tracked Desktop release with the approved Windows wheel set."""
 
 import argparse
+import ast
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -22,7 +23,9 @@ def git(*args):
 
 
 def tracked_files(commit):
-    code = git("archive", commit, f"{APP}/app.py", f"{APP}/desktop_companion",
+    # Git archive normally honors the host's worktree line-ending settings.
+    code = git("-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive", commit,
+               f"{APP}/app.py", f"{APP}/desktop_companion",
                f"{OPS}/Start-IagtDesktop.ps1", f"{OPS}/START-HERE.md", f"{OPS}/windows-cp312-amd64.lock")
     with open_tar(fileobj=BytesIO(code)) as source:
         for member in source:
@@ -30,6 +33,16 @@ def tracked_files(commit):
                 name = ("app/" + member.name.removeprefix(f"{APP}/") if member.name.startswith(f"{APP}/")
                         else PurePosixPath(member.name).name)
                 yield name, source.extractfile(member).read()
+
+
+def desktop_version(source):
+    assignments = [statement for statement in ast.parse(source).body if isinstance(statement, ast.Assign)
+                   and any(isinstance(target, ast.Name) and target.id == "APP_VERSION" for target in statement.targets)]
+    if len(assignments) == 1:
+        value = assignments[0].value
+        if isinstance(value, ast.Constant) and isinstance(value.value, str) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value.value):
+            return value.value
+    raise ValueError("Desktop __init__.py must define one literal APP_VERSION in major.minor.patch format.")
 
 
 def main():
@@ -40,7 +53,7 @@ def main():
     commit = git("rev-parse", "HEAD").decode().strip()
     tree = git("rev-parse", "HEAD^{tree}").decode().strip()
     files = dict(tracked_files(commit))
-    version = re.search(rb'^APP_VERSION = "([0-9.]+)"$', files["app/desktop_companion/__init__.py"], re.M)[1].decode()
+    version = desktop_version(files["app/desktop_companion/__init__.py"])
     release = f"IAGT-Desktop-{version}-owner-sync.1-{commit[:7]}-win-x64"
     files["release.json"] = (json.dumps({"version": release, "commit": commit, "tree": tree,
                                         "platform": "Windows x64 / CPython 3.12"}, indent=2) + "\n").encode()
