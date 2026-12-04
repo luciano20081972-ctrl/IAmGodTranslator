@@ -145,8 +145,11 @@ class SyncManager:
             self._record_api_state(client, payload, last_sync_at=utc_now())
         return payload
 
-    def queue_upload(self, pack_path: Path, novel_id: str, content_type: str = "original") -> UploadJob:
+    def queue_upload(self, pack_path: Path, novel_id: str, content_type: str = "original", *,
+                     expected_url: str | None = None) -> UploadJob:
         profile = self.profile()
+        if expected_url and normalize_website_base_url(expected_url) != profile.base_url:
+            raise ValueError("This download belongs to a different website. Select its recorded website in Sync first.")
         upload = UploadJob(
             id=new_id("upload"),
             pack_path=str(pack_path),

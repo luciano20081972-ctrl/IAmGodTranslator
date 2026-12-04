@@ -612,19 +612,24 @@ class DesktopCompanionApp:
 
     def queue_latest_pack_upload(self) -> None:
         packs = set(self.paths.packs_dir.glob("*.zip"))
-        for job in self.store.jobs():
+        jobs = self.store.jobs()
+        for job in jobs:
             packs.update(Path(path) for path in job.packs_built if Path(path).is_file())
         if not packs:
             messagebox.showinfo(APP_NAME, "No packs are ready yet.")
             return
         try:
-            self.queue_pack_for_preview(max(packs, key=lambda path: path.stat().st_mtime))
+            latest = max(packs, key=lambda path: path.stat().st_mtime)
+            destinations = {job.website_url for job in jobs if job.website_url and latest in map(Path, job.packs_built)}
+            if len(destinations) > 1:
+                raise ValueError("This pack has multiple website destinations. Use Send from the intended download.")
+            self.queue_pack_for_preview(latest, expected_url=next(iter(destinations), None))
         except Exception as exc:
             messagebox.showerror(APP_NAME, friendly_error(exc))
 
-    def queue_pack_for_preview(self, path: Path) -> None:
+    def queue_pack_for_preview(self, path: Path, *, expected_url: str | None = None) -> None:
         manifest = validate_pack(path)["manifest"]
-        upload = self.sync.queue_upload(path, manifest["novel_id"], manifest["content_type"])
+        upload = self.sync.queue_upload(path, manifest["novel_id"], manifest["content_type"], expected_url=expected_url)
         self.show_sync_center()
         self.preview_and_execute_upload(upload.id)
 
@@ -765,7 +770,7 @@ class DesktopCompanionApp:
             pack_path = latest_pack_for_job(job)
         if pack_path is None:
             raise ValueError("Build a pack before sending this job.")
-        self.queue_pack_for_preview(pack_path)
+        self.queue_pack_for_preview(pack_path, expected_url=job.website_url)
 
 
 def parse_chapter_range(value: str) -> list[int]:
