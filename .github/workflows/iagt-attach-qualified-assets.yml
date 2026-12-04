@@ -1,0 +1,41 @@
+name: Attach IAGT owner review assets
+on:
+  push:
+    branches: [codex/iagt-delivery-assets-446d163]
+    paths: ['.github/workflows/iagt-attach-qualified-assets.yml', 'ops/iagt-delivery-assets/**']
+permissions:
+  actions: read
+  contents: write
+jobs:
+  attach:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    if: github.repository == 'luciano20081972-ctrl/IAmGodTranslator'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Attach exact qualified assets to the existing draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_RELEASE: '469152793'
+          TARGET_COMMIT: 446d1631f7af9a400aba005f633c53da153349bf
+          WINDOWS_ARTIFACT: '15842077260'
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          tag=iagt-delivery-11.6.2-446d163
+          gh api "repos/$repo/releases/$TARGET_RELEASE" | jq -e --arg ref "$TARGET_COMMIT" --arg tag "$tag" \
+            '.draft and .target_commitish == $ref and .tag_name == $tag' > /dev/null
+          work="$RUNNER_TEMP/iagt-release-assets"
+          mkdir "$work"
+          gh api "repos/$repo/actions/artifacts/$WINDOWS_ARTIFACT/zip" > "$work/windows.outer.zip"
+          printf '%s  %s\n' 'b354550dd207d19ca4e9c461f7e59b97cdd749efe42376567146311cad5e1f89' "$work/windows.outer.zip" | sha256sum -c -
+          windows=IAGT-Desktop-11.6.2-owner-sync.1-446d163-win-x64.zip
+          unzip -p "$work/windows.outer.zip" "$windows" > "$work/$windows"
+          cp ops/iagt-delivery-assets/* "$work/"
+          cd "$work"
+          sha256sum -c --ignore-missing IAGT-SHA256SUMS.txt
+          gh release upload "$tag" "$windows" IAGT-TRANSLATION-REPAIR-STAGING.md \
+            Inspect-IagtTranslationQueue.py IAGT-CUTOVER-HANDOFF.json \
+            IAGT-DELIVERY-QUALIFICATION-EVIDENCE.zip IAGT-SHA256SUMS.txt --repo "$repo"

@@ -1,0 +1,122 @@
+{
+  "task": "IAGT-FINAL-DELIVERY-AND-QUALIFICATION-02",
+  "status": "engineering_candidate",
+  "desktop": {
+    "draft_pr": "https://github.com/luciano20081972-ctrl/IAmGodTranslator/pull/18",
+    "commit": "446d1631f7af9a400aba005f633c53da153349bf",
+    "tree": "ab5b2e5c9a48e6bcf84a60a280518033f66a4167",
+    "hosted_artifact": {
+      "run_url": "https://github.com/luciano20081972-ctrl/IAmGodTranslator/actions/runs/47336844736",
+      "artifact_id": 15842077260,
+      "github_outer_sha256": "sha256:b354550dd207d19ca4e9c461f7e59b97cdd749efe42376567146311cad5e1f89",
+      "package_sha256": "4ba8c31bce76089a3e6ec47e26f992488491ab19cac77c5f90f97eebdbcd6236",
+      "filename": "IAGT-Desktop-11.6.2-owner-sync.1-446d163-win-x64.zip",
+      "members_verified": 43,
+      "windows_and_linux_members_match": true,
+      "zip_platform_metadata": {
+        "local": [
+          3
+        ],
+        "hosted_windows": [
+          0
+        ]
+      },
+      "linux_package_sha256": "9f981493e139438558940fd94636dab93e440bc583ba75aaba712927cf14ad90",
+      "release": {
+        "version": "IAGT-Desktop-11.6.2-owner-sync.1-446d163-win-x64",
+        "commit": "446d1631f7af9a400aba005f633c53da153349bf",
+        "tree": "ab5b2e5c9a48e6bcf84a60a280518033f66a4167",
+        "platform": "Windows x64 / CPython 3.12"
+      }
+    }
+  },
+  "staging": {
+    "approved_scope": "prepare only; operator cutover requires separate approval",
+    "https_port": 8444,
+    "draft_pr": "https://github.com/luciano20081972-ctrl/IAmGodTranslator/pull/17",
+    "commit": "a57bba44d9e3fcf6587864079b1ec68be0d7912e",
+    "tree": "1f2ff57a791b06ada14dcc7c20f0cc14461c88d0",
+    "frontend_build": "9eca026b73e9628a7ad8c804c8f9025431a09b3aa412c0749a757c8887e75d04",
+    "archive": "IAGT-TRANSLATION-REPAIR-a57bba4-linux-amd64.tar.gz",
+    "archive_sha256": "4cd9260120939af34fab319bb3f02f645c62c12e25f025c45f66a7619941a8f7",
+    "image_ref": "iagt-release:translation-repair-a57bba4",
+    "image_id": "sha256:301fe8900d48a993e4fd7f8496f4f79b46e88ea8ff17e5913ded9a2b62387c1b",
+    "archive_oci_manifest": "sha256:de1190f5395c7b4cba393f87170f7d9a23889bdd7853b5254d997638c30f5d57",
+    "translation_autostart": false,
+    "read_only_queue_inspection": "Inspect-IagtTranslationQueue.py",
+    "runbook": "IAGT-TRANSLATION-REPAIR-STAGING.md",
+    "retain": [
+      "existing PostgreSQL instance and volumes",
+      "existing private Serve route",
+      "prior app image and input values"
+    ],
+    "requires": [
+      "verified recovery point",
+      "matched staging database and schema",
+      "protected recent-job and edition fingerprint receipt",
+      "separate approval for any additive repair",
+      "approved local device acceptance before production transition"
+    ]
+  },
+  "rollback": {
+    "draft_pr": "https://github.com/luciano20081972-ctrl/IAmGodTranslator/pull/16",
+    "commit": "a01fabac9b1917953454674cbf0cdd5d24f064d8",
+    "tree": "ed743f3fbe7849f413ac885c3f894f25e12aa3c2",
+    "image_ref": "iagt-release:private-owner-a01faba",
+    "image_id": "sha256:8abecb58483290f9386adaabd259d80f64c19c50afef8e97a583b3cb11025cc3",
+    "archive_oci_manifest": "sha256:550975467d43aa36cfef8bbf9ad570f37fde84ddda3eeef712a4d29aa1f17274",
+    "action": "restore retained app-only Compose image and source settings and recheck private health and library fingerprints"
+  },
+  "ci": {
+    "a2_exact_head": {
+      "run": "47336834063",
+      "url": "https://github.com/luciano20081972-ctrl/IAmGodTranslator/actions/runs/47336834063",
+      "head": "446d1631f7af9a400aba005f633c53da153349bf",
+      "tree": "ab5b2e5c9a48e6bcf84a60a280518033f66a4167",
+      "frontend_build": "9eca026b73e9628a7ad8c804c8f9025431a09b3aa412c0749a757c8887e75d04",
+      "aggregate": "pass",
+      "profiles": {
+        "regression": {
+          "passed_count": 33,
+          "skips": [
+            "SKIPPED  desktop-foundation  1 of 40 unittest cases"
+          ],
+          "outer_sha256": "sha256:59bece6e4f18e17b429e62caa05c3b923fb2283ffc4c9965038ed702565bb3b4",
+          "inner_sha256": "b8322f51fc6a9ec1d1713d82b8f838addf78caa4946d461fc648bc9a61efb210"
+        },
+        "source": {
+          "passed_count": 6,
+          "skips": [],
+          "outer_sha256": "sha256:e59da3649e5b23ae3b9010c2a14bf193fe3f5b7e2e7a893ae9042ac73796ab74",
+          "inner_sha256": "805c4c310c93cce066afadfaf220a5914fa0c4b9102c39ffd505fa382ab589da"
+        },
+        "postgres": {
+          "passed_count": 1,
+          "skips": [],
+          "outer_sha256": "sha256:931200e38ed240e4a4a0b62a4083baa3e6bf76c4455a1d4008be0e3ce066b5c1",
+          "inner_sha256": "ac02e6d62b388bb93a1cab6062e2cfbda2e85460ecf12e5b3ab1137f88b63eb4"
+        }
+      }
+    },
+    "desktop_owner": "https://github.com/luciano20081972-ctrl/IAmGodTranslator/actions/runs/47336844736",
+    "control_foundation": "https://github.com/luciano20081972-ctrl/IAmGodTranslator/actions/runs/47336844800",
+    "translation_repair_baseline_a2": "https://github.com/luciano20081972-ctrl/IAmGodTranslator/actions/runs/47262714075",
+    "skipped": [
+      "Supabase Preview",
+      "one opt-in public Desktop health test"
+    ]
+  },
+  "gates": {
+    "A": "PASS",
+    "B": "PASS",
+    "C": "PASS",
+    "D": "PASS",
+    "E": "PASS",
+    "F": "PENDING_AUTHORIZED_UBUNTU_AND_PHYSICAL_WINDOWS_IPHONE"
+  },
+  "homelab_ops": {
+    "handoff_status": "prepared; local deployment gate is a draft",
+    "consumer": "https://github.com/luciano20081972-ctrl/homelab-ops/pull/12",
+    "observed_head": "b781e5f1f7004dafb8fde68b9db29aaf3309ae14"
+  }
+}
