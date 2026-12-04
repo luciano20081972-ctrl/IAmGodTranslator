@@ -5,6 +5,15 @@ on:
     branches: [codex/iagt-translation-launch-recovery]
     paths: ['GodTranslator_Desktop_Companion/**', 'ops/iagt-desktop-update/**', 'IAmGodTranslator_Render_Deploy/tools/qa_private_owner_desktop.py', '.github/workflows/iagt-desktop-delivery.yml']
 
+  workflow_call:
+    inputs:
+      review_sha:
+        required: true
+        type: string
+      website_sha:
+        required: true
+        type: string
+
 permissions:
   contents: read
 
@@ -23,13 +32,13 @@ jobs:
           --health-cmd "pg_isready -U postgres -d iagt_auth_fixture"
           --health-interval 5s --health-timeout 4s --health-retries 20
     env:
-      REVIEW_SHA: ${{ github.event.pull_request.head.sha }}
-      WEBSITE_SHA: ${{ github.event.pull_request.base.sha }}
+      REVIEW_SHA: ${{ inputs.review_sha || github.event.pull_request.head.sha }}
+      WEBSITE_SHA: ${{ inputs.website_sha || github.event.pull_request.base.sha }}
       IAGT_AUTH_FIXTURE_DSN: postgresql://postgres@127.0.0.1:5432/iagt_auth_fixture
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ inputs.review_sha || github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
@@ -50,11 +59,11 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 15
     env:
-      REVIEW_SHA: ${{ github.event.pull_request.head.sha }}
+      REVIEW_SHA: ${{ inputs.review_sha || github.event.pull_request.head.sha }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ inputs.review_sha || github.event.pull_request.head.sha }}
           persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
