@@ -32,7 +32,7 @@ try:
 except ModuleNotFoundError:
     GZipMiddleware = None
 
-from app.db import Database, PLATFORM_BACKUP_TABLE_NAMES
+from app.db import Database, PLATFORM_BACKUP_TABLE_NAMES, TranslationLaunchConflict
 from app import native_auth, owner_auth
 from app.translation_quality import NEW_MODELS, STANDARD_PRICES, build_prompt_payload, model_pricing, request_limits, token_cost
 from app.content_import import payload_from_uploads
@@ -1326,19 +1326,16 @@ def create_coverage_translation_job(novel_id: str, payload: dict[str, Any] = Bod
         preview = database.english_coverage_preview(novel_id, chapters=coverage_chapters_from_payload(payload))
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise translation_launch_storage_error(exc) from exc
     chapters = preview["chapters"]["translation_from_original"]
     if not chapters:
         raise HTTPException(status_code=400, detail="no_ai_translation_required")
     settings = {**payload, "selection_mode": "specific", "chapters": ",".join(str(chapter) for chapter in chapters)}
-    try:
-        job = database.create_translation_job(
-            novel_id,
-            chapters,
-            {**settings, "only_untranslated": True,
-             "_selection_diagnostics": {"mode": "coverage-plan", "selected_count": len(chapters), "server_side_selection": True}},
-        )
-    except (LookupError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    job = persist_translation_launch(novel_id, chapters, {
+        **settings, "only_untranslated": True,
+        "_selection_diagnostics": {"mode": "coverage-plan", "selected_count": len(chapters), "server_side_selection": True},
+    })
     audit_event(
         "english_coverage_translation_job_created",
         actor_role="admin",
@@ -1347,8 +1344,7 @@ def create_coverage_translation_job(novel_id: str, payload: dict[str, Any] = Bod
         summary="Translation job created from English coverage plan",
         metadata={"novel_id": novel_id, "chapter_count": len(chapters), "coverage_policy": preview["policy"], "job_id": str(job["id"])},
     )
-    translation_runner.start(str(job["id"]))
-    return {"ok": True, "job": job, "coverage_plan": preview}
+    return {**translation_launch_response(job), "coverage_plan": preview}
 
 
 @app.post("/api/novels/{novel_id}/archive")
@@ -1461,14 +1457,14 @@ def translation_estimate(payload: dict[str, Any] = Body(...), _: None = Depends(
 
 @app.post("/api/translation/jobs")
 def create_translation_job(payload: dict[str, Any] = Body(...), _: None = Depends(require_translator)) -> dict[str, object]:
-    novel_id = payload.get("novel_id") or default_novel_id()
-    selection = translation_selection(novel_id, payload)
     try:
-        job = database.create_translation_job(novel_id, selection["chapters"], {**payload, "_selection_diagnostics": selection["diagnostics"]})
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        novel_id = payload.get("novel_id") or default_novel_id()
+        selection = translation_selection(novel_id, payload)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise translation_launch_storage_error(exc) from exc
+    job = persist_translation_launch(novel_id, selection["chapters"], {**payload, "_selection_diagnostics": selection["diagnostics"]})
     audit_event(
         "translation_job_create",
         actor_role="translator",
@@ -1477,8 +1473,39 @@ def create_translation_job(payload: dict[str, Any] = Body(...), _: None = Depend
         summary="Translation job created",
         metadata={"novel_id": novel_id, "chapter_count": len(selection["chapters"]), "selection": selection["diagnostics"], "model": payload.get("model")},
     )
-    translation_runner.start(str(job["id"]))
-    return {"ok": True, "job": job}
+    return translation_launch_response(job)
+
+
+def persist_translation_launch(novel_id: str, chapters: list[int], settings: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return database.create_translation_job(novel_id, chapters, settings, validate_launch=True)
+    except TranslationLaunchConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise translation_launch_storage_error(exc) from exc
+
+
+def translation_launch_storage_error(exc: Exception) -> HTTPException:
+    sqlstate = getattr(exc, "sqlstate", None)
+    LOGGER.error("Translation launch failed error_type=%s sqlstate=%s", exc.__class__.__name__, sqlstate)
+    if sqlstate in {"42703", "42P01", "42P10"}:
+        return HTTPException(status_code=503, detail="Translation queue schema is incompatible. Ask the operator to check the translation queue schema.")
+    return HTTPException(status_code=500, detail="The translation job could not be saved. Check the job list before retrying.")
+
+
+def translation_launch_response(job: dict[str, Any]) -> dict[str, Any]:
+    response = {"ok": True, "job": job}
+    if job["status"] in {"queued", "running"}:
+        try:
+            translation_runner.start(str(job["id"]))
+        except Exception as exc:
+            LOGGER.error("Saved translation job could not start job_id=%s error_type=%s", job["id"], exc.__class__.__name__)
+            response["scheduler_warning"] = "Job saved. The scheduler could not start; use Resume to try again."
+    return response
 
 
 @app.get("/api/translation/jobs")
@@ -2203,6 +2230,7 @@ def translation_selection(novel_id: str, payload: dict[str, Any]) -> dict[str, A
                 "invalid_chapter_numbers": [],
             },
         }
+    payload["selection_mode"] = "specific"
     parsed = parse_specific_chapters(str(payload.get("chapters") or ""))
     return {
         "chapters": parsed["chapters"],

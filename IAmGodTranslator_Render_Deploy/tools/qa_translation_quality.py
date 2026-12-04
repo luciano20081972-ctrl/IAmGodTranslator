@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
 from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
+from uuid import uuid4
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -91,6 +93,8 @@ def check_store(db: Database) -> dict:
     assert db.translation_job(limited["id"])["items"][0]["attempts"] == 1
     below = db.create_translation_job("quality-fixture", [1], {**settings, "max_per_chapter_budget": cap / 2})
     assert db.claim_translation_item(below["id"], "worker")["status"] == "paused"
+    for paused_job in (limited, below):
+        db.set_job_status(paused_job["id"], "cancelled")
     return {"backend": db.config.backend, "snapshot": "PASS", "preservation": "PASS", "retries_and_caps": "PASS",
             "activation_and_reversal": "PASS"}
 
@@ -163,10 +167,126 @@ def check_provider_and_api(db: Database) -> dict:
     return {"mocked_responses": "PASS", "authorized_job_review": "PASS", "unauthorized_activation": "PASS"}
 
 
+def check_launch_recovery(db: Database) -> dict:
+    from fastapi.testclient import TestClient
+    from app import main
+
+    novel = "launch-fixture"
+    db.save_novel_metadata(novel, {"title": "Synthetic retranslation launch"})
+    guidance = db.save_translation_guidance(novel, GLOSSARY, STYLE)
+    for number in range(1, 909):
+        db.upsert_chapter(novel, number, f"Chapter {number}", SOURCE, None, OLD, "gpt-4o-mini")
+    old_chapter = db.chapter_text(novel, 1, "english")
+    path = "/api/translation/jobs"
+    estimate_path = "/api/translation/estimate"
+    payload = {"novel_id": novel, "selection_mode": "specific", "chapters": "1-500,8",
+               "next_count": 25, "batch_size": 25, "translation_mode": "advanced", "speed_preset": "balanced",
+               "only_untranslated": False, "model": "gpt-6-luna", "launch_id": str(uuid4())}
+
+    def counts():
+        with db.connect() as conn:
+            jobs = conn.execute(f"SELECT COUNT(*) AS n FROM {db.table('translation_jobs')} WHERE novel_id = ?", (novel,)).fetchone()
+            items = conn.execute(f"""SELECT COUNT(*) AS n, SUM(estimated_cost) AS reserved
+                FROM {db.table('translation_job_items')} WHERE novel_id = ?""", (novel,)).fetchone()
+        return int(jobs["n"]), int(items["n"]), round(float(items["reserved"] or 0), 8)
+
+    api = TestClient(main.app, raise_server_exceptions=False)
+    assert api.post(path, json=payload).status_code == 401
+    main.app.dependency_overrides[main.require_translator] = lambda: None
+    try:
+        with patch.object(main, "database", db), patch.object(main.translation_runner, "start") as enqueue:
+            with db.connect() as conn:
+                conn.execute(f"ALTER TABLE {db.table('translation_jobs')} DROP COLUMN settings_json")
+            assert db.prepare_translation_queue()["translation_jobs"] == ["settings_json"]
+            response = api.post(estimate_path, json=payload)
+            assert response.status_code == 200, response.text
+            estimate = response.json()
+            assert estimate["eligible_count"] == estimate["selected_count"] == estimate["existing_english_count"] == 500
+            assert estimate["duplicates_removed"] == 1 and estimate["model"] == "gpt-6-luna"
+            assert estimate["glossary_version"] == guidance["glossary_version"]
+            entire = api.post(estimate_path, json={**payload, "selection_mode": "entire-novel"}).json()
+            assert entire["eligible_count"] == 908
+            next_batch = api.post(estimate_path, json={**payload, "selection_mode": "next-untranslated"}).json()
+            assert next_batch["eligible_count"] == 25
+            response = api.post(path, json=payload)
+            assert response.headers["content-type"].startswith("application/json"), response.text
+            if db.config.backend == "postgres":
+                assert response.status_code == 503 and "schema is incompatible" in response.json()["detail"]
+            else:
+                assert response.status_code == 500 and "could not be saved" in response.json()["detail"]
+            assert counts() == (0, 0, 0) and not enqueue.called
+            assert db.prepare_translation_queue(apply=True)["translation_jobs"] == ["settings_json"]
+            assert not any(db.prepare_translation_queue(apply=True).values())
+
+            for cap in ({"max_total_budget": estimate["budget_reservation"] - 0.000001},
+                        {"max_per_chapter_budget": estimate["max_item_reservation"] / 2}):
+                response = api.post(path, json={**payload, **cap})
+                assert response.status_code == 400 and "reservation exceeds" in response.json()["detail"]
+            response = api.post(path, json={**payload, "only_untranslated": True})
+            assert response.status_code == 400 and "No eligible chapters" in response.json()["detail"]
+            assert counts() == (0, 0, 0) and not enqueue.called
+
+            exact = {**payload, "max_total_budget": estimate["budget_reservation"],
+                     "max_per_chapter_budget": estimate["max_item_reservation"]}
+            enqueue.side_effect = RuntimeError("Synthetic scheduler start failure")
+            response = api.post(path, json=exact)
+            assert response.status_code == 200, response.text
+            assert "scheduler_warning" in response.json()
+            job = response.json()["job"]
+            assert job["id"] == payload["launch_id"] and job["status"] == "queued" and job["total_items"] == 500
+            assert [item["chapter_number"] for item in job["items"]] == list(range(1, 501))
+            assert job["model"] == job["settings"]["model"] == "gpt-6-luna"
+            assert counts() == (1, 500, estimate["budget_reservation"])
+            enqueue.side_effect = None
+            assert api.post(path, json=exact).json()["job"]["id"] == job["id"]
+            assert api.post(path, json={**exact, "chapters": "501"}).status_code == 409
+            assert api.post(path, json={**exact, "launch_id": str(uuid4()), "chapters": "499-501"}).status_code == 409
+            assert counts() == (1, 500, estimate["budget_reservation"])
+
+            one = {**payload, "chapters": "501", "launch_id": str(uuid4())}
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                launches = list(pool.map(lambda _: api.post(path, json=one), range(2)))
+            assert all(result.status_code == 200 and result.json()["job"]["id"] == one["launch_id"] for result in launches)
+            assert counts()[:2] == (2, 501)
+            before_failure = counts()
+            with patch.object(db, "_translation_job", side_effect=RuntimeError("Synthetic readback failure")):
+                failed = api.post(path, json={**payload, "chapters": "502-504", "launch_id": None})
+            assert failed.status_code == 500 and failed.json()["detail"]
+            assert counts() == before_failure
+
+            runner = main.TranslationRunner(db)
+            with patch.object(main, "async_openai_client") as provider:
+                send = provider.return_value.responses.create = AsyncMock(return_value=SimpleNamespace(
+                    output_text=NEW, status="completed", usage=SimpleNamespace(input_tokens=130, output_tokens=40)))
+                asyncio.run(runner._run_job(one["launch_id"], mock=False))
+                send.assert_awaited_once()
+                assert send.call_args.kwargs["model"] == "gpt-6-luna"
+            review = api.get(f"{path}/{one['launch_id']}/editions/501").json()
+            assert review["text"] == NEW and review["active"]["text"] == OLD and not review["is_default"]
+            assert review["metadata"]["model"] == "gpt-6-luna"
+            assert review["metadata"]["glossary_version"] == guidance["glossary_version"]
+            assert api.post(path, json=one).json()["job"]["status"] == "completed"
+            assert db.chapter_text(novel, 1, "english") == old_chapter
+            assert db.chapter_text(novel, 501, "original")["text"] == SOURCE
+            assert counts() == before_failure
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                launches = list(pool.map(lambda key: api.post(path, json={**payload, "chapters": "502", "launch_id": key}),
+                                         [str(uuid4()), str(uuid4())]))
+            assert sorted(result.status_code for result in launches) == [200, 409]
+            assert counts()[:2] == (3, 502)
+    finally:
+        main.app.dependency_overrides.pop(main.require_translator, None)
+    return {"backend": db.config.backend, "launch_500_of_908": "PASS", "legacy_schema_recovery": "PASS",
+            "atomic_rollback_and_budget": "PASS", "duplicate_launch": "PASS", "luna_review_edition": "PASS"}
+
+
 if __name__ == "__main__":
     os.environ.pop("OPENAI_API_KEY", None)
     os.environ["TRANSLATION_AUTOSTART"] = "false"
     with TemporaryDirectory(prefix="iagt-quality-") as root:
         store = Database(f"sqlite:///{Path(root) / 'fixture.sqlite3'}")
         store.initialize()
-        print(json.dumps({**check_store(store), **check_provider_and_api(store)}, indent=2))
+        launch_store = Database(f"sqlite:///{Path(root) / 'launch.sqlite3'}")
+        launch_store.initialize()
+        print(json.dumps({**check_store(store), **check_provider_and_api(store),
+                          "launch_recovery": check_launch_recovery(launch_store)}, indent=2))

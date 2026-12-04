@@ -112,15 +112,17 @@ def overlap_proof() -> dict[str, Any]:
             "claim_seconds": item.get("claim_duration_seconds"),
             "save_seconds": item.get("save_duration_seconds"),
         }
-        for item in completed[:4]
+        for item in completed
     ]
-    starts = [parse_time(item["provider_start"]) for item in timeline]
-    ends = [parse_time(item["provider_end"]) for item in timeline]
-    mathematical_overlap = max(starts) < min(ends)
+    assert len(completed) == 8 and all(
+        item["provider_start"] and item["provider_end"] and parse_time(item["provider_start"]) < parse_time(item["provider_end"])
+        for item in timeline
+    )
+    peak = peak_overlap(completed)
     return {
-        "passed": mathematical_overlap and peak_overlap(completed) >= 4,
-        "peak_overlap": peak_overlap(completed),
-        "mathematical_overlap": mathematical_overlap,
+        "passed": peak >= 4,
+        "peak_overlap": peak,
+        "mathematical_overlap": peak >= 4,
         "timeline": timeline,
     }
 
@@ -131,11 +133,13 @@ def peak_overlap(items: list[dict[str, Any]]) -> int:
         start = item.get("provider_started_at")
         end = item.get("provider_finished_at")
         if start and end:
-            events.append((parse_time(start), 1))
-            events.append((parse_time(end), -1))
+            started, finished = parse_time(start), parse_time(end)
+            if started < finished:
+                events.extend(((started, 1), (finished, -1)))
     active = 0
     peak = 0
-    for _, delta in sorted(events, key=lambda event: (event[0], -event[1])):
+    # End intervals before starting new ones at the same timestamp.
+    for _, delta in sorted(events):
         active += delta
         peak = max(peak, active)
     return peak

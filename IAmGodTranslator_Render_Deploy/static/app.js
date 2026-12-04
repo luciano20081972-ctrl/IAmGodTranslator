@@ -2679,7 +2679,7 @@ function translatePayload() {
     max_total_budget: numberOrNull("#maxTotalBudget"),
     max_per_chapter_budget: numberOrNull("#maxPerChapterBudget"),
     retry_count: numberOrNull("#retryCount"),
-    batch_size: useAdvancedControls ? numberOrNull("#batchSize") : null,
+    batch_size: useAdvancedControls && !["specific", "entire-novel"].includes(selectionMode) ? numberOrNull("#batchSize") : null,
     concurrency: useAdvancedControls ? numberOrNull("#translationConcurrency") : null,
     stop_on_budget: true,
     use_reference: document.querySelector("#useReference").checked,
@@ -2703,6 +2703,7 @@ function renderChapterPreview() {
   if (customLabel) customLabel.hidden = mode !== "next-untranslated" || document.querySelector("#nextCount")?.value !== "custom";
   const onlyUntranslated = document.querySelector("#onlyUntranslated");
   onlyUntranslated.disabled = mode === "entire-novel";
+  document.querySelector("#batchSize")?.closest("label")?.toggleAttribute("hidden", ["specific", "entire-novel"].includes(mode));
   if (mode === "entire-novel") {
     target.textContent = "Every chapter with Original text is selected. The translated editions stay in review until explicitly activated.";
     validateTranslateForm();
@@ -2833,7 +2834,9 @@ async function createTranslationJob(event) {
   button.disabled = true;
   let created;
   try {
-    created = await api("/api/translation/jobs", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(translatePayload())});
+    state.lastEstimate.launchId ??= crypto.randomUUID();
+    const body = JSON.stringify({...translatePayload(), launch_id: state.lastEstimate.launchId});
+    created = await api("/api/translation/jobs", {method: "POST", headers: {"Content-Type": "application/json"}, body});
   } catch (error) {
     toast(error.message);
     validateTranslateForm();
@@ -2841,8 +2844,8 @@ async function createTranslationJob(event) {
   }
   localStorage.removeItem(translateDraftKey(created.job.novel_id));
   rememberRecent("jobs", {id: created.job.id, label: `Job ${created.job.id.slice(0, 8)}`, href: "#/jobs", at: new Date().toISOString()});
-  toast(`Job ${created.job.id.slice(0, 8)} started.`);
-  pushNotification("translation", "Translation job started", `${created.job.total_items || 0} chapter items queued.`, `#/jobs/${created.job.id}`);
+  toast(created.scheduler_warning || `Job ${created.job.id.slice(0, 8)} queued.`);
+  pushNotification("translation", "Translation job queued", `${created.job.total_items || 0} chapter items queued.`, `#/jobs/${created.job.id}`);
   window.location.hash = `#/jobs/${created.job.id}`;
 }
 
