@@ -1,0 +1,76 @@
+# Apply to the one approved app/warm Compose service after the existing base.
+# Docker Compose 2.24.4+ is required for !reset/!override.
+x-owner-environment: &owner-environment
+  APP_ENV: "production"
+  IAGT_AUTH_MODE: "owner"
+  AUTH_ENABLED: "true"
+  GT_TEST_AUTH_ENABLED: "false"
+  TRANSLATION_AUTOSTART: "false"
+  DATABASE_URL: ""
+  ADMIN_PASSWORD: ""
+  ADMIN_SESSION_SECRET: ""
+  RENDER_GIT_COMMIT: ${IAGT_OWNER_RELEASE:?pin the reviewed source commit}
+  IAGT_OWNER_ORIGIN: ${IAGT_OWNER_ORIGIN:?set the exact private HTTPS origin}
+  IAGT_OWNER_SOCKET: "/run/iagt-owner/app.sock"
+  IAGT_OWNER_ALLOWLIST: "/run/secrets/iagt_owner_allowlist"
+  IAGT_SERVE_PID: ${IAGT_SERVE_PID:?pin the observed tailscaled PID}
+  IAGT_SERVE_START_TICKS: ${IAGT_SERVE_START_TICKS:?pin the observed tailscaled start time}
+  IAGT_SERVE_UID: "0"
+
+x-private-owner: &private-owner
+  image: ${IAGT_OWNER_IMAGE:?load the reviewed private-owner image}
+  pid: host
+  user: "10000:10000"
+  read_only: true
+  tmpfs:
+    - /tmp:nosuid,nodev,noexec
+  # Health is checked over the real authorized HTTPS path. A Docker HTTP
+  # healthcheck would be an untrusted peer and cannot prove readiness.
+  healthcheck:
+    disable: true
+  entrypoint:
+    - /bin/sh
+    - -ec
+    - 'IFS= read -r DATABASE_URL < /run/secrets/iagt_database_url || test -n "$$DATABASE_URL"; test -n "$$DATABASE_URL"; export DATABASE_URL; exec "$$@"'
+    - iagt-start
+  command: ["python", "-m", "app.owner_server"]
+  volumes:
+    - type: bind
+      source: /run/iagt-owner
+      target: /run/iagt-owner
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${IAGT_LOCAL_DB_URL_FILE:?protected authoritative DB URL file}
+      target: /run/secrets/iagt_database_url
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${IAGT_OWNER_ALLOWLIST_FILE:?protected verified owner mapping on Ubuntu}
+      target: /run/secrets/iagt_owner_allowlist
+      read_only: true
+      bind:
+        create_host_path: false
+
+services:
+  app:
+    <<: *private-owner
+    ports: !reset []
+    expose: !reset []
+    cap_add: !reset []
+    cap_drop: !override ["ALL"]
+    security_opt: !override ["no-new-privileges:true"]
+    environment:
+      <<: *owner-environment
+      DB_SCHEMA: ${IAGT_LOCAL_SCHEMA:?pin the approved local schema}
+  warm:
+    <<: *private-owner
+    ports: !reset []
+    expose: !reset []
+    cap_add: !reset []
+    cap_drop: !override ["ALL"]
+    security_opt: !override ["no-new-privileges:true"]
+    environment:
+      <<: *owner-environment
+      DB_SCHEMA: ${IAGT_WARM_SCHEMA:?set the reviewed warm schema}

@@ -1,0 +1,151 @@
+#requires -Version 7.2
+[CmdletBinding()]
+param(
+    [ValidateSet('VerifyBundle','Preflight','BackupPlan','Backup','LoadImage','Deploy','Verify','Rollback')]
+    [string] $Action = 'Preflight',
+    [string] $SshTarget,
+    [string] $Plan,
+    [string] $ReceiptDirectory,
+    [ValidateSet('Deploy','Rollback')] [string] $ApprovedAction,
+    [ValidatePattern('^[a-f0-9]{64}$')] [string] $ApprovedPlanSha256,
+    [string] $BackupCheckout,
+    [string] $BackupEnvironment,
+    [string] $BackupScopeManifest,
+    [ValidatePattern('^[a-f0-9]{64}$')] [string] $ApprovedBackupScopeSha256
+)
+$ErrorActionPreference = 'Stop'
+$root = $PSScriptRoot
+
+function Hash-File([string] $Path) {
+    (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+$seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($line in Get-Content -LiteralPath (Join-Path $root 'SHA256SUMS')) {
+    if ($line -cnotmatch '^([a-f0-9]{64})  ([^\\:]+)$') { throw 'Invalid package manifest.' }
+    $want, $name = $Matches[1], $Matches[2]
+    if ($name.StartsWith('/') -or $name -match '(^|/)[.]{1,2}(/|$)' -or !$seen.Add($name)) {
+        throw 'Invalid package member.'
+    }
+    if ((Hash-File (Join-Path $root $name)) -cne $want) { throw "Package checksum differs for $name." }
+}
+foreach ($name in @('Invoke-IagtPrivateOwner.ps1','go-live.py','release.json','images/private-owner-linux-amd64.tar.gz')) {
+    if (!$seen.Contains($name)) { throw "Missing package member $name." }
+}
+if ($Action -eq 'VerifyBundle') { Write-Host 'Private-owner release package checksums verified.'; exit 0 }
+$release = Get-Content -Raw -LiteralPath (Join-Path $root 'release.json') | ConvertFrom-Json
+
+if ($Action -in @('BackupPlan','Backup')) {
+    if (!$BackupCheckout -or !$BackupEnvironment -or !$BackupScopeManifest) { throw 'Use the existing scoped backup checkout and manifests.' }
+    $rev = & git -C $BackupCheckout rev-parse HEAD
+    if ($LASTEXITCODE -ne 0 -or $rev -cne $release.homelab_backup_commit) { throw 'Wrong backup checkout.' }
+    $changes = & git -C $BackupCheckout status --porcelain
+    if ($LASTEXITCODE -ne 0 -or $changes) { throw 'Use a clean backup checkout.' }
+    $steps = @('-ReviewedSha',$release.homelab_backup_commit,'-EnvironmentFile',$BackupEnvironment,
+               '-ScopeManifest',$BackupScopeManifest)
+    if ($Action -eq 'Backup') {
+        if (!$ApprovedBackupScopeSha256) { throw 'Exact backup-scope approval required.' }
+        $steps += @('-ApprovedScopeSha256',$ApprovedBackupScopeSha256,'-Execute')
+    }
+    & pwsh -NoProfile -File (Join-Path $BackupCheckout 'scripts/Invoke-HomelabBackup.ps1') @steps
+    if ($LASTEXITCODE -ne 0) { throw 'The existing encrypted backup operation stopped.' }
+    exit 0
+}
+if ($Action -eq 'LoadImage') {
+    $endpoint = & docker context inspect desktop-linux --format '{{.Endpoints.docker.Host}}'
+    if ($LASTEXITCODE -ne 0 -or $endpoint -ne 'npipe:////./pipe/dockerDesktopLinuxEngine') {
+        throw 'Import the image into local Windows Docker Desktop only.'
+    }
+    & docker --context desktop-linux load --input (Join-Path $root 'images/private-owner-linux-amd64.tar.gz')
+    if ($LASTEXITCODE -ne 0) { throw 'Image import failed.' }
+    $id = & docker --context desktop-linux image inspect $release.image --format '{{.Id}}'
+    if ($LASTEXITCODE -ne 0 -or $id -cne $release.image) { throw 'Imported image identity differs.' }
+    exit 0
+}
+
+if (!$SshTarget) { $SshTarget = Read-Host 'Existing trusted Ubuntu SSH alias or user@host' }
+if ($SshTarget -cnotmatch '^[A-Za-z0-9][A-Za-z0-9_.-]*(?:@[A-Za-z0-9][A-Za-z0-9_.-]*)?$') {
+    throw 'Use the existing trusted SSH target.'
+}
+
+$operation = if ($Action -eq 'Preflight') { if ($Plan) { 'Check' } else { 'Inspect' } } else { $Action }
+$payload = 'owner'
+$origin = $null
+
+function Read-Receipt([string] $Name) {
+    $path = Join-Path $ReceiptDirectory "$Name.txt"
+    $bytes = [IO.File]::ReadAllBytes($path)
+    $actual = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+    if ($site.$Name -cne $actual) { throw "Approved evidence differs for $Name." }
+    [Text.Encoding]::UTF8.GetString($bytes).TrimStart([char]0xFEFF)
+}
+
+if ($operation -ne 'Inspect') {
+    if (!$Plan) { throw 'Supply the protected owner rollout plan.' }
+    $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $Plan).Path)
+    if ($bytes.Length -gt 8192) { throw 'Plan exceeds 8192 bytes.' }
+    $site = [Text.Encoding]::UTF8.GetString($bytes).TrimStart([char]0xFEFF) | ConvertFrom-Json
+    $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+    if ($site.mode -cne 'owner' -or $site.release -cne $release.commit -or $site.tree -cne $release.tree -or
+        $site.image_id -cne $release.image -or $site.ssh_target -cne $SshTarget) { throw 'Site plan identity differs.' }
+    $origin = $site.origin
+    if ($origin -cnotmatch '^https://[a-z0-9][a-z0-9.-]+[.]ts[.]net(?::[1-9][0-9]{0,4})?$') {
+        throw 'Pin one exact existing private HTTPS origin.'
+    }
+    Write-Host "Plan SHA-256 $hash"
+    if ($Action -in @('Deploy','Rollback')) {
+        if ($ApprovedAction -cne $Action -or $ApprovedPlanSha256 -cne $hash -or !$ReceiptDirectory) {
+            throw 'The exact operation and plan require separate owner approval.'
+        }
+        foreach ($name in @('rollback_receipt','data_authority_receipt','image_receipt','ingress_receipt')) {
+            [void](Read-Receipt $name)
+        }
+        $backup = Read-Receipt 'backup_receipt' | ConvertFrom-Json
+        $restore = Read-Receipt 'restore_receipt' | ConvertFrom-Json
+        if ($backup.status -cne 'PASS' -or $backup.archive_sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+            $backup.machine_sha256 -cne $site.machine_sha256 -or $backup.database -cne $site.postgres.database -or
+            $backup.schema -cne $site.postgres.schema -or $restore.status -cne 'PASS' -or
+            $restore.archive_sha256 -cne $backup.archive_sha256 -or $restore.release -cne $release.commit) {
+            throw 'Backup and protected isolated restore do not match this site and release.'
+        }
+        $staged = Read-Receipt 'staged_test_receipt' | ConvertFrom-Json
+        if ($staged.status -cne 'PASS' -or $staged.image -cne $release.image -or $staged.release -cne $release.commit -or
+            $staged.owner_mapping_sha256 -cne $site.allowlist_sha256) { throw 'The site staging receipt does not match the approved image and owner mapping.' }
+        if ($Action -eq 'Deploy') {
+            $now = [DateTimeOffset]::UtcNow
+            if (!$backup.completed_at_utc -or !$site.backup_valid_until_utc -or
+                [DateTimeOffset]$backup.completed_at_utc -gt $now -or [DateTimeOffset]$site.backup_valid_until_utc -lt $now) {
+                throw 'The reviewed backup is outside the approved window.'
+            }
+        } elseif ($site.rollback_expected_commit -cnotmatch '^[a-f0-9]{40}$' -or
+                  $site.rollback_expected_build -cnotmatch '^[a-f0-9]{64}$') {
+            throw 'Pin the prior served commit and build before authorizing rollback.'
+        }
+    }
+    $payload = [Convert]::ToBase64String($bytes)
+}
+$ssh = (Get-Command ssh -CommandType Application | Select-Object -First 1).Source
+$opts = @('-T','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ConnectTimeout=8',
+          '-o','ServerAliveInterval=15','-o','ServerAliveCountMax=3','-o','ForwardAgent=no','-o','ClearAllForwardings=yes')
+$source = Get-Content -Raw -LiteralPath (Join-Path $root 'go-live.py')
+$source | & $ssh @opts $SshTarget "python3 -I - $operation $payload"
+if ($LASTEXITCODE -ne 0) { throw 'Ubuntu operation stopped. Keep evidence privately and follow the approved recovery decision.' }
+
+if ($Action -in @('Deploy','Verify','Rollback')) {
+    $curl = (Get-Command curl.exe -CommandType Application | Select-Object -First 1).Source
+    $health = & $curl -q --noproxy '*' -fsS --max-time 15 "$origin/api/desktop/health"
+    if ($LASTEXITCODE -ne 0) { throw 'Private HTTPS check failed.' }
+    $health = $health | ConvertFrom-Json
+    $commit = if ($Action -eq 'Rollback') { $site.rollback_expected_commit } else { $release.commit }
+    $build = if ($Action -eq 'Rollback') { $site.rollback_expected_build } else { $release.frontend_build }
+    if ($health.ok -ne $true -or $health.database -cne 'reachable' -or
+        $health.deployment_source_commit -cne $commit -or $health.frontend_build_id -cne $build) {
+        throw 'Private route returned an unexpected image, frontend or database state.'
+    }
+    if ($Action -ne 'Rollback') {
+        $account = & $curl -q --noproxy '*' -fsS --max-time 15 "$origin/api/account/me"
+        if ($LASTEXITCODE -ne 0 -or ($account | ConvertFrom-Json).authenticated -ne $true) { throw 'Tailnet owner session was not confirmed.' }
+        $denied = & $curl -q --noproxy '*' -sS -o NUL -w '%{http_code}' --max-time 15 "$origin/api/admin/users"
+        if ($LASTEXITCODE -ne 0 -or $denied -ne '401') { throw 'Protected route did not deny the unelevated client.' }
+    }
+    Write-Host 'Private release identity and health passed. Record actual device and administrator acceptance separately.'
+}

@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 from urllib.parse import urlsplit
+from uuid import UUID
 import warnings
 
 IAGT = "60d4c3dc0f6ef720107b2c2c0dbe79c034291197"
@@ -20,6 +21,9 @@ SECRETS = {name: "/srv/infra/secrets/iamgodtranslator-" + name.replace("_", "-")
            for name in ("admin_password", "admin_session_secret")}
 DATABASE_ENTRYPOINT = 'IFS= read -r DATABASE_URL < /run/secrets/iagt_database_url || test -n "$DATABASE_URL"; test -n "$DATABASE_URL"; export DATABASE_URL; exec "$@"'
 DOCKER = ["docker", "--host", "unix:///var/run/docker.sock"]
+OWNER_DIRECTORY = Path("/run/iagt-owner")
+OWNER_SOCKET = str(OWNER_DIRECTORY / "app.sock")
+OWNER_FILE = "/run/secrets/iagt_owner_allowlist"
 
 
 class Stop(Exception):
@@ -97,16 +101,22 @@ def absolute_file(value):
     return value
 
 
-def pg_check(plan):
+def pg_check(plan, *, rollback=False):
     pg = plan["postgres"]
     for key in ("database", "schema", "app_role"):
         require(re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", pg[key]), "Invalid PostgreSQL database, schema, or role.")
     require(hash_id(pg["container_id"]), "Pin the full existing PostgreSQL container ID.")
-    query = (f"SELECT system_identifier::text, current_database() FROM pg_control_system(); "
-             f"SELECT has_database_privilege(oid, current_database(), 'CREATE') "
-             f"AND has_schema_privilege(oid, to_regnamespace('{pg['schema']}'), 'USAGE') "
+    owner_release = plan.get("mode") == "owner"
+    startup = "" if owner_release and not rollback else "has_database_privilege(oid, current_database(), 'CREATE') AND "
+    version = ", current_setting('server_version_num')::int / 10000" if owner_release else ""
+    query = (f"SELECT system_identifier::text, current_database(){version} FROM pg_control_system(); "
+             f"SELECT {startup}has_schema_privilege(oid, to_regnamespace('{pg['schema']}'), 'USAGE') "
              f"AND has_schema_privilege(oid, to_regnamespace('{pg['schema']}'), 'CREATE') "
              f"AND rolcanlogin AND NOT rolsuper FROM pg_roles WHERE rolname = '{pg['app_role']}';")
+    if owner_release:
+        owner_id = read_owner(plan)["user_id"]
+        query += (f"SELECT count(*) FROM \"{pg['schema']}\".user_profiles "
+                  f"WHERE user_id = '{owner_id}' AND role IN ('user','translator','admin');")
     if pg.get("inspection_password_file"):
         path = pg["inspection_password_file"]
         require(re.fullmatch(r"/[a-zA-Z0-9_./-]+", path) and ".." not in Path(path).parts,
@@ -119,7 +129,10 @@ def pg_check(plan):
     actual = run([*DOCKER, "exec", "--user", "postgres", pg["container_id"], *prefix, "psql", "-X", "-w",
                   "-v", "ON_ERROR_STOP=1", "-At", "-U", "homelab_admin", "-d", pg["database"], "-c", query],
                  "Read-only local PostgreSQL identity check").splitlines()
-    require(actual == [f'{pg["system_id"]}|{pg["database"]}', "t"],
+    expected = [f'{pg["system_id"]}|{pg["database"]}' + ("|18" if owner_release else ""), "t"]
+    if owner_release:
+        expected.append("1")
+    require(actual == expected,
             "PostgreSQL identity, schema, or the qualified startup privileges differ.")
 
 
@@ -161,8 +174,14 @@ def load_compose(plan, stage):
         image = json.loads(run([*DOCKER, "image", "inspect", "--", settings["image"]], "Local image inspection"))[0]
         require(image["Id"] == spec["images"][service], "Local image differs from the approved image ID.")
         if stage == "deploy":
-            require(image["Id"] == IMAGE_ID and image["Os"] == "linux" and image["Architecture"] == "amd64",
+            owner_release = plan.get("mode") == "owner"
+            expected_id = plan["image_id"] if owner_release else IMAGE_ID
+            require(image["Id"] == expected_id and image["Os"] == "linux" and image["Architecture"] == "amd64",
                     "Candidate is not the qualified Linux/AMD64 image.")
+            if owner_release:
+                labels = image["Config"].get("Labels") or {}
+                require(labels.get("org.opencontainers.image.revision") == plan["release"]
+                        and labels.get("org.iagt.git-tree") == plan["tree"], "Image source or tree differs.")
             check_settings(plan, settings, model, service)
     return command
 
@@ -181,15 +200,20 @@ def check_settings(plan, service, model, name):
     def secret_file(key):
         return secret_files.get(key) or secret_files.get("/run/secrets/" + key)
 
-    require(env.get("RENDER_GIT_COMMIT") == IAGT and env.get("TRANSLATION_AUTOSTART") == "false",
+    owner_release = plan.get("mode") == "owner"
+    require(env.get("RENDER_GIT_COMMIT") == (plan["release"] if owner_release else IAGT)
+            and env.get("TRANSLATION_AUTOSTART") == "false",
             "IAGT must report the qualified commit and disable automatic translation.")
     require(not any(env.get(key) for key in ("ADMIN_PASSWORD", "ADMIN_SESSION_SECRET", "DATABASE_URL")),
             "Use the protected mounts without environment overrides.")
-    require(all(secret_file(key) == path for key, path in SECRETS.items()), "Restore the existing administrator mounts.")
+    if owner_release:
+        check_owner_settings(plan, service, env, secret_file)
+    else:
+        require(all(secret_file(key) == path for key, path in SECRETS.items()), "Restore the existing administrator mounts.")
     target = secret_file("iagt_database_url")
     require(target == plan["database_url_file"], "Database URL mount differs from the plan.")
     require(all(stat.S_ISREG(meta.st_mode) and meta.st_size and not meta.st_mode & 0o007
-                for meta in (Path(path).lstat() for path in (*SECRETS.values(), target))),
+                for meta in (Path(path).lstat() for path in ((target,) if owner_release else (*SECRETS.values(), target)))),
             "A required credential file is empty, missing or lacks protection.")
     entrypoint = service.get("entrypoint") or []
     require(len(entrypoint) == 4 and entrypoint[:2] == ["/bin/sh", "-ec"] and entrypoint[3] == "iagt-start"
@@ -197,15 +221,90 @@ def check_settings(plan, service, model, name):
             "Expected the qualified application launch wrapper for the protected database URL.")
     require(isinstance(service.get("command"), list) and len(service["command"]) > 0,
             "Pin the observed application command.")
-    for address in (env.get("FORWARDED_ALLOW_IPS") or "").split(","):
-        try:
-            ipaddress.ip_address(address)
-        except ValueError:
-            raise Stop("Pin exact trusted proxy IPs for HTTPS cookie recognition.") from None
+    if not owner_release:
+        for address in (env.get("FORWARDED_ALLOW_IPS") or "").split(","):
+            try:
+                ipaddress.ip_address(address)
+            except ValueError:
+                raise Stop("Pin exact trusted proxy IPs for HTTPS cookie recognition.") from None
     value = Path(target).read_text().strip()
     require(not value.startswith("postgresql+"), "IAGT requires a libpq-compatible database URL.")
     pg_dsn(value, plan["postgres"], env.get("DB_SCHEMA") or "godtranslator_v10")
     pg_network(plan, service, model)
+
+
+def unique_object(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs), "Duplicate owner allowlist key.")
+    return result
+
+
+def read_owner(plan):
+    path = Path(absolute_file(plan["allowlist_file"]))
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_size <= 4096 and not info.st_mode & 0o007,
+                "The owner allowlist must be a protected regular file.")
+        data = stream.read(4097)
+    require(hashlib.sha256(data).hexdigest() == plan["allowlist_sha256"], "Owner mapping digest differs.")
+    result = json.loads(data, object_pairs_hook=unique_object)
+    require(isinstance(result, dict) and set(result) == {"login", "user_id"}
+            and str(UUID(result["user_id"])) == result["user_id"]
+            and re.fullmatch(r"[A-Za-z0-9.!#$%&'*+_~^\/=-]+@[A-Za-z0-9.-]+", result["login"])
+            and len(result["login"]) <= 254, "Allowlist must pin one existing owner login and UUID.")
+    return result
+
+
+def serve_identity():
+    pid = int(run(["systemctl", "show", "tailscaled.service", "--property=MainPID", "--value"], "tailscaled identity"))
+    require(pid > 1, "No running tailscaled systemd service.")
+    name, _, fields = Path(f"/proc/{pid}/stat").read_text(encoding="ascii").rpartition(")")
+    require(name.split("(", 1)[1] == "tailscaled" and Path(f"/proc/{pid}/status").stat().st_uid == 0,
+            "This deployment expects the root-owned tailscaled process.")
+    return pid, int(fields.split()[19])
+
+
+def check_owner_settings(plan, service, env, secret_file):
+    require(not service.get("ports") and service.get("pid") == "host" and service.get("read_only") is True
+            and service.get("user") == "10000:10000" and "ALL" in (service.get("cap_drop") or [])
+            and not service.get("cap_add") and "no-new-privileges:true" in (service.get("security_opt") or [])
+            and service.get("command") == ["python", "-m", "app.owner_server"],
+            "Owner mode requires no TCP publishing, a hardened non-root container and the peer-checked launcher.")
+    require(env.get("IAGT_AUTH_MODE") == "owner" and env.get("APP_ENV") == "production"
+            and env.get("AUTH_ENABLED") == "true" and env.get("IAGT_OWNER_ORIGIN") == plan["origin"]
+            and env.get("IAGT_OWNER_SOCKET") == OWNER_SOCKET and env.get("IAGT_OWNER_ALLOWLIST") == OWNER_FILE
+            and env.get("GT_TEST_AUTH_ENABLED") in {None, "", "false"} and env.get("IAGT_SERVE_UID") == "0",
+            "Resolved owner mode settings differ from the approved private deployment.")
+    pid, start = serve_identity()
+    require(env.get("IAGT_SERVE_PID") == str(pid) and env.get("IAGT_SERVE_START_TICKS") == str(start),
+            "The configured tailscaled PID/start time differs from the live service.")
+    entries = [entry for entry in service.get("volumes") or [] if entry.get("target") == str(OWNER_DIRECTORY)]
+    require(len(entries) == 1 and entries[0].get("type") == "bind" and entries[0].get("source") == str(OWNER_DIRECTORY)
+            and not entries[0].get("read_only"), "Mount the private host socket directory at the identical container path.")
+    metadata = OWNER_DIRECTORY.lstat()
+    require(stat.S_ISDIR(metadata.st_mode) and metadata.st_uid == 10000 and stat.S_IMODE(metadata.st_mode) == 0o700,
+            "Owner socket directory ownership or mode differs.")
+    require(secret_file("iagt_owner_allowlist") == plan["allowlist_file"], "Owner allowlist mount differs.")
+    read_owner(plan)
+
+
+def owner_route(plan, action):
+    status = json.loads(run(["tailscale", "serve", "status", "--json"], "Serve route check"))
+    origin = urlsplit(plan["origin"])
+    port = origin.port or 443
+    require(origin.scheme == "https" and not (status.get("AllowFunnel") or {}), "Serve must be private HTTPS.")
+    chosen = f"{origin.hostname}:{port}"
+    handlers = status["Web"][chosen]["Handlers"]
+    require(set(handlers) == {"/"} and status["TCP"][str(port)].get("HTTPS") is True,
+            "The approved host must have one HTTPS root handler.")
+    actual = handlers["/"].get("Proxy")
+    prior = plan["prior_serve_proxy"]
+    desired = "unix:" + OWNER_SOCKET
+    allowed = {prior, desired} if action == "Check" else {prior if action == "Rollback" else desired}
+    require(actual in allowed, "The real Serve upstream is outside the approved cutover state.")
+    occurrences = [(host,path) for host, web in status["Web"].items()
+                   for path, handler in web.get("Handlers", {}).items() if handler.get("Proxy") == desired]
+    require(occurrences == ([(chosen,"/")] if actual == desired else []), "An alternate Serve route targets the owner socket.")
 
 
 def current_ids(plan, command, spec):
@@ -262,16 +361,31 @@ def rollout(command, services):
 
 def preflight(plan):
     pg_check(plan)
-    load_compose(plan, "rollback")
+    old_command = load_compose(plan, "rollback")
     require(set(plan["previous_ids"]) == set(plan["services"]), "Every service needs a witnessed previous container.")
     for name, identifier in plan["previous_ids"].items():
         previous = inspect_container(identifier)
         labels = previous["Config"]["Labels"]
+        if plan.get("mode") == "owner":
+            require(run([*old_command, "ps", "--all", "-q", name], "Current Compose service") == identifier,
+                    "The current service ID differs from the approved incumbent.")
         require(labels.get("com.docker.compose.project") == plan["project"]
                 and labels.get("com.docker.compose.service") == name
                 and previous["Image"] == plan["rollback"]["images"][name],
                 "Existing topology or rollback image differs from the plan.")
     receipts = ["backup_receipt", "restore_receipt", "data_authority_receipt", "rollback_receipt", "image_receipt"]
+    if plan.get("mode") == "owner":
+        receipts += ["ingress_receipt", "staged_test_receipt"]
+        for identifier in run([*DOCKER, "ps", "-q", "--no-trunc"], "Serving instance inventory").splitlines():
+            if identifier in plan["previous_ids"].values():
+                continue
+            candidate = inspect_container(identifier)
+            labels = candidate["Config"].get("Labels") or {}
+            sibling = (labels.get("com.docker.compose.project") == plan["project"]
+                       and labels.get("com.docker.compose.service") in {"app", "warm"})
+            require(not sibling and not re.fullmatch(r"/(?:iamgodtranslator|iagt)(?:[-_.](?:app|warm|web|primary))?",
+                                                     candidate["Name"], re.I),
+                    "Stop other IAGT instances through the separately approved cutover plan.")
     require(all(hash_id(plan[key]) and plan[key] != "0" * 64 for key in receipts),
             "Pin all required signed-off operator evidence digests.")
     floor = plan["minimum_memory_mib"]
@@ -302,10 +416,21 @@ def main():
     action = sys.argv[1]
     if action == "Inspect":
         inventory()
+        if len(sys.argv) > 2 and sys.argv[2] == "owner":
+            pid, tick = serve_identity()
+            emit({"tailscaled_pid": pid, "tailscaled_start_ticks": tick})
         return
     plan = json.loads(base64.b64decode(sys.argv[2], validate=True))
     app = plan["app"]
-    require(app == "iagt" and plan["release"] == IAGT, "Out-of-scope release.")
+    owner_release = plan.get("mode") == "owner"
+    if owner_release:
+        require(action in {"Check", "Deploy", "Verify", "Rollback"}
+                and re.fullmatch(r"[a-f0-9]{40}", plan["release"])
+                and re.fullmatch(r"[a-f0-9]{40}", plan["tree"])
+                and re.fullmatch(r"sha256:[a-f0-9]{64}", plan["image_id"]), "Out-of-scope owner release or action.")
+        owner_route(plan, action)
+    else:
+        require(app == "iagt" and plan["release"] == IAGT, "Out-of-scope release.")
     require(plan["machine_sha256"] == machine_id() and private_ingress(), "Host identity or private ingress check failed.")
     services = plan["services"]
     require(services in (["app"], ["warm"]),
@@ -315,8 +440,14 @@ def main():
     if action == "Rollback":
         require(plan["rollback_same_database_compatible"] is True,
                 "Container rollback incompatible. Use the approved recovery and write-reconciliation procedure.")
-        pg_check(plan)
+        pg_check(plan, rollback=True)
         old = load_compose(plan, "rollback")
+        if owner_release:
+            for service in services:
+                identifier = run([*old, "ps", "--all", "-q", service], "Locate approved rollback service")
+                current = inspect_container(identifier)
+                require(current["Image"] in {plan["deploy"]["images"][service], plan["rollback"]["images"][service]},
+                        "Unexpected serving image. Stop for local review.")
         rollout(old, services)
         current_ids(plan, old, plan["rollback"])
         return

@@ -164,7 +164,12 @@ class Database:
     def initialize(self) -> None:
         with self.connect() as conn:
             if self.config.backend == "postgres":
-                conn.execute(f'CREATE SCHEMA IF NOT EXISTS "{self.config.schema}"')
+                # PostgreSQL checks database CREATE even for an existing
+                # schema in CREATE SCHEMA IF NOT EXISTS. A restored schema
+                # can be owned by the application without that database grant.
+                existing = conn.execute("SELECT to_regnamespace(?) AS existing", (self.config.schema,)).fetchone()
+                if existing["existing"] is None:
+                    conn.execute(f'CREATE SCHEMA IF NOT EXISTS "{self.config.schema}"')
             execute_script(conn, self._schema_sql())
             self._apply_additive_migrations(conn)
 

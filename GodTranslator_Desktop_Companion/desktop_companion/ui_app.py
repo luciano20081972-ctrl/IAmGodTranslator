@@ -208,6 +208,7 @@ class DesktopCompanionApp:
         self.ctk.CTkButton(form, text="Manual Sync", command=self.refresh_sync_status).grid(row=3, column=1, sticky="ew", padx=8, pady=8)
         self.sync_token = self._entry(form, "Manual bearer token (kept in memory only)", 4, 0, show="*")
         self.ctk.CTkButton(form, text="Use Bearer Token", command=self.check_authentication).grid(row=4, column=1, sticky="ew", padx=8, pady=8)
+        self.ctk.CTkButton(form, text="Enable Admin via Tailscale", command=lambda: self.sign_in_admin(owner=True)).grid(row=5, column=0, sticky="ew", padx=8, pady=8)
         self.sync_result = self.ctk.CTkTextbox(self.body, height=220)
         self.sync_result.grid(row=2, column=0, sticky="ew", pady=8)
         self._uploads_table(row=3)
@@ -518,7 +519,7 @@ class DesktopCompanionApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def sign_in_admin(self) -> None:
+    def sign_in_admin(self, *, owner: bool = False) -> None:
         if self.sign_in_active:
             return
         profile = self.remember_website()
@@ -527,16 +528,18 @@ class DesktopCompanionApp:
         if not profile.base_url.startswith("https://"):
             messagebox.showerror(APP_NAME, "Administrator sign-in requires the website's trusted HTTPS URL.")
             return
-        password = simpledialog.askstring("Sign in as Admin", f"Administrator password for {profile.base_url}",
-                                          show="*", parent=self.root)
-        if password is None:
-            return
-        if not password:
-            messagebox.showerror(APP_NAME, "Enter the website administrator password.")
-            return
+        password = None
+        if not owner:
+            password = simpledialog.askstring("Sign in as Admin", f"Administrator password for {profile.base_url}",
+                                              show="*", parent=self.root)
+            if password is None:
+                return
+            if not password:
+                messagebox.showerror(APP_NAME, "Enter the website administrator password.")
+                return
         self.sign_in_active = True
 
-        def worker(secret: str) -> None:
+        def worker(secret: str | None) -> None:
             try:
                 self.sync.sign_in_admin(secret, expected_url=profile.base_url)
                 self.events.put("Administrator authenticated. Preview a pack before executing any import.")
