@@ -99,10 +99,17 @@ jobs:
             & $exe -c 'import desktop_companion.ui_app'
             if ($LASTEXITCODE -ne 0) { throw 'Windows Companion import failed' }
           } finally { Pop-Location }
-          Add-Content -LiteralPath (Join-Path $release.FullName 'START-HERE.md') -Value 'tamper control'
-          $tamperLog = Join-Path $env:RUNNER_TEMP 'tamper.log'
-          $bad = Start-Process -FilePath powershell.exe -ArgumentList @('-NoProfile','-File',('"' + $installer + '"'),'-VerifyOnly') -RedirectStandardError $tamperLog -Wait -NoNewWindow -PassThru
-          if ($bad.ExitCode -eq 0 -or !(Select-String -LiteralPath $tamperLog -SimpleMatch 'Package checksum differs')) { throw 'Tampered package was accepted' }
+          $member = Join-Path $release.FullName 'START-HERE.md'
+          $beforeTamper = (Get-FileHash -LiteralPath $member).Hash
+          Set-Content -LiteralPath $member -Value 'tamper control' -Encoding ascii
+          if ($beforeTamper -ceq (Get-FileHash -LiteralPath $member).Hash) { throw 'Tamper fixture did not change the package member' }
+          $PSNativeCommandUseErrorActionPreference = $false
+          $tamperMessage = & powershell.exe -NoProfile -File $installer -VerifyOnly 2>&1
+          $tamperExit = $LASTEXITCODE
+          $tamperMessage | Out-String | Write-Host
+          if ($tamperExit -eq 0 -or ($tamperMessage -join "`n") -notmatch 'Package checksum differs for START-HERE\.md') {
+            throw "Tamper rejection was not demonstrated (exit $tamperExit)"
+          }
           Write-Host 'Offline Windows setup, module import, local data preservation and tamper rejection passed.'
           Get-FileHash -LiteralPath $archive.FullName -Algorithm SHA256
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
