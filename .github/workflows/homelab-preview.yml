@@ -1,0 +1,94 @@
+name: Homelab preview eligible artifact
+on:
+  pull_request:
+    branches: [codex/iagt-private-owner-desktop-qualification, preview-homelab]
+  push:
+    branches: [preview-homelab]
+permissions: {}
+concurrency:
+  group: homelab-preview-${{ github.repository }}
+  cancel-in-progress: false
+jobs:
+  website-gates:
+    uses: ./.github/workflows/a2-release-gates.yml
+    permissions:
+      contents: read
+    with:
+      review_sha: ${{ github.event.pull_request.head.sha || github.sha }}
+  desktop-gates:
+    uses: ./.github/workflows/iagt-desktop-delivery.yml
+    permissions:
+      contents: read
+    with:
+      review_sha: ${{ github.event.pull_request.head.sha || github.sha }}
+      website_sha: ${{ github.base_ref == 'codex/iagt-private-owner-desktop-qualification' && github.event.pull_request.base.sha || github.event.pull_request.head.sha || github.sha }}
+  build-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Build and smoke-test exact IAGT preview
+        shell: bash
+        env:
+          REVIEW_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$GITHUB_REPOSITORY" = luciano20081972-ctrl/IAmGodTranslator
+          bash .homelab-preview/build-smoke.sh iagt "$REVIEW_SHA"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: github.event_name == 'push' && github.ref == 'refs/heads/preview-homelab' && vars.HOMELAB_PREVIEW_PUBLICATION_ENABLED == 'true'
+        with:
+          name: verified-preview-image
+          path: |
+            preview-image.tar
+            preview-image.sha256
+          retention-days: 1
+          if-no-files-found: error
+  publish:
+    needs: [build-test, website-gates, desktop-gates]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/preview-homelab' && vars.HOMELAB_PREVIEW_PUBLICATION_ENABLED == 'true'
+    environment: homelab-preview-publication
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: verified-preview-image
+      - name: Push the tested bytes without running application code
+        id: publish
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = luciano20081972-ctrl/IAmGodTranslator
+          image=ghcr.io/luciano20081972-ctrl/iagt-homelab-preview
+          test "$(wc -l < preview-image.sha256)" -eq 1
+          grep -Ex '[a-f0-9]{64}  preview-image.tar' preview-image.sha256
+          sha256sum --check preview-image.sha256
+          docker image load --input preview-image.tar
+          local_ref="homelab-reviewed-preview:$GITHUB_SHA"
+          test "$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$local_ref")" = "$GITHUB_SHA"
+          target="$image:sha-$GITHUB_SHA"
+          trap 'docker logout ghcr.io >/dev/null' EXIT
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          unset GHCR_TOKEN
+          docker tag "$local_ref" "$target"
+          docker push "$target"
+          digest=$(docker buildx imagetools inspect "$target" --format '{{.Manifest.Digest}}')
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          printf 'image=%s\ndigest=%s\n' "$image" "$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
+        with:
+          subject-name: ${{ steps.publish.outputs.image }}
+          subject-digest: ${{ steps.publish.outputs.digest }}
+          push-to-registry: true

@@ -7,6 +7,11 @@ on:
       - 'codex/iagt-v12-*'
       - codex/post-v11.6.1-downloader-acquisition-security-quality
       - 'v11.*'
+  workflow_call:
+    inputs:
+      review_sha:
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       expected_sha:
@@ -53,7 +58,7 @@ jobs:
         shell: bash
     env:
       PROFILE: ${{ matrix.profile }}
-      EVENT_SHA: ${{ github.head_ref == 'codex/iagt-final-integration-03' && github.event.pull_request.head.sha || github.sha }}
+      EVENT_SHA: ${{ inputs.review_sha || (github.head_ref == 'codex/iagt-final-integration-03' && github.event.pull_request.head.sha) || github.sha }}
       MANUAL_SHA: ${{ inputs.expected_sha }}
       MANUAL_TREE: ${{ inputs.expected_tree }}
       MANUAL_BUILD: ${{ inputs.expected_build_id }}
@@ -62,7 +67,7 @@ jobs:
       - name: Checkout event source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ github.head_ref == 'codex/iagt-final-integration-03' && github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.review_sha || (github.head_ref == 'codex/iagt-final-integration-03' && github.event.pull_request.head.sha) || github.sha }}
           persist-credentials: false
 
       - name: Verify checkout identity
