@@ -79,7 +79,6 @@ jobs:
           local_ref="homelab-reviewed-preview:$GITHUB_SHA"
           test "$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$local_ref")" = "$GITHUB_SHA"
           target="$image:sha-$GITHUB_SHA"
-          trap 'docker logout ghcr.io >/dev/null' EXIT
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           unset GHCR_TOKEN
           docker tag "$local_ref" "$target"
@@ -92,3 +91,7 @@ jobs:
           subject-name: ${{ steps.publish.outputs.image }}
           subject-digest: ${{ steps.publish.outputs.digest }}
           push-to-registry: true
+      - name: Registry cleanup
+        if: always()
+        shell: bash
+        run: docker logout ghcr.io
