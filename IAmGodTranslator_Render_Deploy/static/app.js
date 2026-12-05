@@ -2867,12 +2867,17 @@ function jobActions(job) {
   const actions = [];
   if (["queued", "running"].includes(job.status)) {
     actions.push(["pause", "Pause"], ["stop", "Stop"]);
+    if (PRIVATE_OWNER && state.admin && !job.activity?.active_workers &&
+        job.settings?.bounded_budget && job.max_total_budget > 0 && job.max_per_chapter_budget > 0) {
+      actions.unshift(["run-next", "Run translation"]);
+    }
   } else if (job.status === "paused") {
-    actions.push(["resume", "Resume"], ["stop", "Stop"]);
+    actions.push(["resume", PRIVATE_OWNER ? "Requeue" : "Resume"], ["stop", "Stop"]);
   } else if (job.status === "failed") {
     actions.push(["retry-failed", "Retry Failed"], ["stop", "Stop"]);
   }
-  return actions.map(([action, label]) => `<button data-job-action="${action}" data-job="${job.id}">${label}</button>`).join("") || `<span class="muted">No actions</span>`;
+  return actions.map(([action, label]) => `<button type="button" data-job-action="${action}" data-job="${job.id}"
+    ${action === "run-next" ? `data-total-cap="${job.max_total_budget}" data-chapter-cap="${job.max_per_chapter_budget}"` : ""}>${label}</button>`).join("") || `<span class="muted">No actions</span>`;
 }
 
 function jobNovelTitle(job) {
@@ -2889,9 +2894,25 @@ function truncateMiddle(value, max = 24) {
 
 function bindJobButtons() {
   document.querySelectorAll("[data-job-action]").forEach((button) => button.addEventListener("click", async () => {
-    await api(`/api/translation/jobs/${button.dataset.job}/${button.dataset.jobAction}`, {method: "POST"});
-    invalidateCache("/api/translation/jobs");
-    route();
+    const {job, jobAction, totalCap, chapterCap} = button.dataset;
+    const options = {method: "POST"};
+    if (jobAction === "run-next") {
+      if (!window.confirm(`Run this translation job with OpenAI? Maximum total USD ${totalCap}, maximum per chapter USD ${chapterCap}. Requests already sent may incur charges after Stop.`)) return;
+      options.headers = {"Content-Type": "application/json"};
+      options.body = JSON.stringify({
+        approve_spend: true, max_total_budget: Number(totalCap), max_per_chapter_budget: Number(chapterCap),
+      });
+    }
+    button.disabled = true;
+    try {
+      await api(`/api/translation/jobs/${job}/${jobAction}`, options);
+      invalidateCache("/api/translation/jobs");
+      route();
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      button.disabled = false;
+    }
   }));
 }
 
@@ -4427,7 +4448,9 @@ function validateTranslateForm() {
     } else if (needsAllConfirmation) {
       launchReason.textContent = "Confirm the all-chapters launch before creating the job.";
     } else {
-      launchReason.textContent = "Estimate is current. Launch Job will create persistent queued chapter items for this novel.";
+      launchReason.textContent = PRIVATE_OWNER
+        ? "Launch Job saves the queue. Set both budget limits and choose Run translation in Jobs to approve spending."
+        : "Estimate is current. Launch Job will create persistent queued chapter items for this novel.";
     }
   }
   return valid && !overBudget && !noEligible && !needsAllConfirmation;

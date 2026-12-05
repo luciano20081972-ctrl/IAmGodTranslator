@@ -67,7 +67,7 @@ Chinese `original_text` is always the translation source.
 
 `reference_text` is optional style guidance only. A chapter with Original text and no Reference text remains eligible for translation.
 
-OpenAI is called only when an authenticated translator/admin explicitly runs a real translation item. Automated QA should use `POST /api/translation/jobs/{job_id}/run-next?mock=true`.
+Private-owner mode keeps automatic translation off. Launch Job saves the queue. An elevated owner selects **Run translation** and confirms the total and per-chapter spending caps before the worker can call OpenAI. See the [private-owner staging procedure](../ops/iagt-local-deploy/PRIVATE-OWNER-START-HERE.md#separately-approved-one-chapter-translation-acceptance). Automated owner-mode QA uses a mocked Responses client.
 
 ## Admin Auth
 
