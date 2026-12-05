@@ -18,6 +18,7 @@ param(
     [ValidatePattern('^[a-f0-9]{40}$')] [string] $ReviewedTree,
     [ValidatePattern('^[a-f0-9]{64}$')] [string] $ReviewedFrontendBuild,
     [ValidatePattern('^[1-9][0-9]*$')] [string] $QualificationRun,
+    [ValidatePattern('^[1-9][0-9]*$')] [string] $QualificationAttempt,
     [string] $OutputPlan
 )
 $ErrorActionPreference = 'Stop'
@@ -45,7 +46,8 @@ foreach ($name in @('Invoke-IagtPrivateOwner.ps1','go-live.py','release.json','i
 $release = Get-Content -Raw -LiteralPath (Join-Path $root 'release.json') | ConvertFrom-Json
 $qualified = $release.format -ceq 'iagt-private-owner-staging-v1'
 if ($qualified -or $ExpectedManifestSha256 -or $Action -eq 'PrepareStaging') {
-    if (!$qualified -or !$ExpectedManifestSha256 -or !$ReviewedCommit -or !$ReviewedTree -or !$ReviewedFrontendBuild -or !$QualificationRun) {
+    if (!$qualified -or !$ExpectedManifestSha256 -or !$ReviewedCommit -or !$ReviewedTree -or !$ReviewedFrontendBuild -or
+        !$QualificationRun -or !$QualificationAttempt) {
         throw 'Pin the independently obtained manifest hash, reviewed source and qualification run.'
     }
     if ($release.repository -cne 'luciano20081972-ctrl/IAmGodTranslator' -or
@@ -56,6 +58,7 @@ if ($qualified -or $ExpectedManifestSha256 -or $Action -eq 'PrepareStaging') {
         $release.image_archive -cne 'images/private-owner-linux-amd64.tar.gz' -or
         $release.qualification.head_commit -cne $ReviewedCommit -or
         [string]$release.qualification.run_id -cne $QualificationRun -or
+        [string]$release.qualification.attempt -cne $QualificationAttempt -or
         $release.qualification.workflow -cne '.github/workflows/iagt-private-owner.yml' -or
         (Hash-File (Join-Path $root $release.image_archive)) -cne $release.image_archive_sha256) {
         throw 'Package identity differs from the reviewed release or qualification run.'

@@ -10,6 +10,7 @@ Use PowerShell 7.2+, the reviewed Git checkout, and the existing trusted OpenSSH
 # Set these from the verified review and receipt before running the commands.
 $Reviewed = '<40-character commit>'
 $Run = '<private-owner qualification run ID>'
+$Attempt = '<qualification run attempt number>'
 $ExpectedManifest = '<independently obtained SHA256SUMS digest>'
 $Tree = git rev-parse "${Reviewed}^{tree}"
 $Build = git show "${Reviewed}:IAmGodTranslator_Render_Deploy/config/frontend_build_id"
@@ -21,6 +22,7 @@ $Pins = @{
     ReviewedTree = $Tree
     ReviewedFrontendBuild = $Build
     QualificationRun = $Run
+    QualificationAttempt = $Attempt
 }
 $Launcher = '.\ops\iagt-local-deploy\Invoke-IagtPrivateOwner.ps1'
 & $Launcher -Action VerifyBundle @Pins

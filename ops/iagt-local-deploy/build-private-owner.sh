@@ -10,7 +10,7 @@ case "$out/" in "$(git rev-parse --show-toplevel)/"*) echo "Use an output path o
 mkdir -- "$out"
 work=$(mktemp -d)
 pg="iagt-release-pg-${work##*.}"
-trap 'docker rm -f "$pg" >/dev/null 2>&1 || true; rm -rf -- "$work"' EXIT
+trap 'docker rm -f "$pg" >/dev/null 2>&1 || true; docker volume rm "$pg" >/dev/null 2>&1 || true; rm -rf -- "$work"' EXIT
 git archive "$sha" .github/qualification/python-linux-x86_64-cp312.lock IAmGodTranslator_Render_Deploy ops/iagt-local-deploy | tar -x -C "$work"
 website="$work/IAmGodTranslator_Render_Deploy"
 ops="$work/ops/iagt-local-deploy"
@@ -18,7 +18,7 @@ tree=$(git rev-parse 'HEAD^{tree}')
 build=$(cat "$website/config/frontend_build_id")
 [[ "$build" =~ ^[0-9a-f]{64}$ ]]
 python "$website/tools/frontend_build.py"
-mkdir -p "$work/context/wheels" "$out/images" "$work/pg"
+mkdir -p "$work/context/wheels" "$out/images"
 # Same PR #16 runtime wheel subset, generated from the current A2 hash lock.
 awk '!/^(beautifulsoup4|customtkinter|darkdetect|greenlet|playwright|pyyaml|soupsieve)==/' \
   "$work/.github/qualification/python-linux-x86_64-cp312.lock" > "$work/context/runtime.lock"
@@ -38,13 +38,14 @@ test "$identity" = "$image linux/amd64 10000:10000 $sha $tree $build"
 
 # Both containers have only loopback. The mount carries a disposable PostgreSQL Unix socket.
 chmod a+r "$ops/tests/rehearse_image.py"
+docker volume create "$pg" >/dev/null
 docker run -d --name "$pg" --network none --tmpfs /var/lib/postgresql \
-  --mount "type=bind,src=$work/pg,dst=/var/run/postgresql" \
+  --mount "type=volume,src=$pg,dst=/var/run/postgresql" \
   -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=iagt_auth_fixture \
   postgres@sha256:882236b897e39051d2368c5ccc6cda944904723506b2dfc97f2a8f5bc9afa382 >/dev/null
 timeout 110 docker run --rm --network none --read-only --cap-drop ALL \
   --security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,noexec,mode=1777,size=48m \
-  --mount "type=bind,src=$work/pg,dst=/run/fixture-postgres,readonly" \
+  --mount "type=volume,src=$pg,dst=/run/fixture-postgres,readonly" \
   --mount "type=bind,src=$ops/tests/rehearse_image.py,dst=/rehearse_image.py,readonly" \
   -e "RENDER_GIT_COMMIT=$sha" "$image" python /rehearse_image.py "$sha" "$build"
 

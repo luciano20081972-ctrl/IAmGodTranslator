@@ -21,8 +21,6 @@ def sha(path):
 
 def sums(root):
     manifest = root / "SHA256SUMS"
-    files = (OPS.name + ".fixture")  # No fixtures contain private state.
-    (root / files).write_text("synthetic", encoding="ascii")
     listed = sorted(path for path in root.rglob("*") if path.is_file() and path != manifest)
     manifest.write_text("".join(f"{sha(path)}  {path.relative_to(root).as_posix()}\n" for path in listed),
                         encoding="ascii")
@@ -45,7 +43,7 @@ def main():
             "image": IMAGE, "image_tag": "iagt-private-owner-staging:" + COMMIT,
             "image_archive": ARCHIVE, "image_archive_sha256": sha(archive),
             "qualification": {"workflow": ".github/workflows/iagt-private-owner.yml",
-                              "run_id": "123", "head_commit": COMMIT},
+                              "run_id": "123", "attempt": "1", "head_commit": COMMIT},
         }
         metadata = root / "release.json"
         metadata.write_text(json.dumps(release), encoding="ascii")
@@ -53,9 +51,9 @@ def main():
         command = [shell, "-NoProfile", "-NonInteractive", "-File", str(OPS / "Invoke-IagtPrivateOwner.ps1"),
                    "-BundleDirectory", str(root)]
 
-        def check(*args, error=None, reviewed=COMMIT):
+        def check(*args, error=None, reviewed=COMMIT, attempt="1"):
             pins = ["-ExpectedManifestSha256", manifest, "-ReviewedCommit", reviewed, "-ReviewedTree", TREE,
-                    "-ReviewedFrontendBuild", BUILD, "-QualificationRun", "123"]
+                    "-ReviewedFrontendBuild", BUILD, "-QualificationRun", "123", "-QualificationAttempt", attempt]
             result = subprocess.run([*command, *pins, *args], capture_output=True, text=True)
             if error is None:
                 assert result.returncode == 0, result.stdout + result.stderr
@@ -64,6 +62,7 @@ def main():
 
         check("-Action", "VerifyBundle")
         check("-Action", "VerifyBundle", reviewed="e" * 40, error="Package identity differs")
+        check("-Action", "VerifyBundle", attempt="2", error="Package identity differs")
         original = archive.read_bytes()
         archive.write_bytes(original + b"tampered")
         check("-Action", "VerifyBundle", error="Package checksum differs")

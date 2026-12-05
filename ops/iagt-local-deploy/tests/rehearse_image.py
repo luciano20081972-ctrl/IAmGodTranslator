@@ -126,8 +126,13 @@ def observe(root, commit, build, job, db_env):
         with process([sys.executable, "-m", "app.owner_server"], env=env) as server:
             for _ in range(120):
                 assert server.poll() is None, "Loaded image owner server stopped"
-                if path.is_socket():
-                    break
+                with socket.socket(socket.AF_UNIX) as ready:
+                    try:
+                        ready.connect(str(path))
+                    except (FileNotFoundError, ConnectionRefusedError):
+                        pass
+                    else:
+                        break
                 time.sleep(0.05)
             else:
                 raise RuntimeError("Loaded image owner server did not create its socket")
