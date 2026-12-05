@@ -2892,12 +2892,35 @@ function truncateMiddle(value, max = 24) {
   return `${text.slice(0, edge)}...${text.slice(-edge)}`;
 }
 
+function approveTranslationSpend(totalCap, chapterCap) {
+  const dialog = document.createElement("dialog");
+  dialog.className = "command-dialog";
+  dialog.setAttribute("aria-labelledby", "translationSpendTitle");
+  dialog.setAttribute("aria-describedby", "translationSpendLimits");
+  dialog.innerHTML = `<form method="dialog"><section class="panel">
+    <h2 id="translationSpendTitle">Run translation with OpenAI?</h2>
+    <p id="translationSpendLimits">Maximum total USD ${escapeHtml(totalCap)}, maximum per chapter USD ${escapeHtml(chapterCap)}.
+      Requests already sent may incur charges after Stop.</p>
+    <div class="actions"><button value="cancel" autofocus>Cancel</button>
+      <button class="primary" value="approve">Approve and run</button></div>
+  </section></form>`;
+  document.body.appendChild(dialog);
+  return new Promise((resolve) => {
+    dialog.addEventListener("close", () => {
+      const approved = dialog.returnValue === "approve";
+      dialog.remove();
+      resolve(approved);
+    }, {once: true});
+    dialog.showModal();
+  });
+}
+
 function bindJobButtons() {
   document.querySelectorAll("[data-job-action]").forEach((button) => button.addEventListener("click", async () => {
     const {job, jobAction, totalCap, chapterCap} = button.dataset;
     const options = {method: "POST"};
     if (jobAction === "run-next") {
-      if (!window.confirm(`Run this translation job with OpenAI? Maximum total USD ${totalCap}, maximum per chapter USD ${chapterCap}. Requests already sent may incur charges after Stop.`)) return;
+      if (!await approveTranslationSpend(totalCap, chapterCap)) return;
       options.headers = {"Content-Type": "application/json"};
       options.body = JSON.stringify({
         approve_spend: true, max_total_budget: Number(totalCap), max_per_chapter_budget: Number(chapterCap),

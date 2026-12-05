@@ -243,15 +243,16 @@ def browsers(origin, port, chromium, job_id):
                 page.goto(origin+f"/#/jobs/{job_id}")
                 run_translation=page.get_by_role("button",name="Run translation",exact=True).first
                 expect(run_translation).to_be_visible()
-                confirmations=[]
-                def dismiss(dialog):
-                    confirmations.append(dialog.message)
-                    dialog.dismiss()
-                page.once("dialog",dismiss)
                 run_translation.press("Enter")
-                assert len(confirmations)==1 and "Maximum total USD 0.05" in confirmations[0]
-                page.once("dialog",lambda dialog: dialog.accept())
+                spending=page.get_by_role("dialog",name="Run translation with OpenAI?")
+                expect(spending).to_contain_text("Maximum total USD 0.05, maximum per chapter USD 0.01")
+                cancel=spending.get_by_role("button",name="Cancel")
+                expect(cancel).to_be_focused()
+                cancel.press("Escape")
+                expect(spending).to_have_count(0)
+                expect(run_translation).to_be_focused()
                 run_translation.press("Enter")
+                spending.get_by_role("button",name="Approve and run").press("Enter")
                 expect(page.get_by_text("The protected OpenAI credential is unavailable.",exact=False)).to_be_visible()
                 page.goto(origin+"/#/admin")
                 expect(page.get_by_role("button",name="Exit Admin Mode",exact=True).last).to_be_visible()
