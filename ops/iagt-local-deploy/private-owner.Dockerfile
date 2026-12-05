@@ -1,7 +1,9 @@
 FROM python@sha256:1aaa65a85fda306ffb8b910824d4e93bdce61e212c7e87168123ea3073b41a1a
 ARG SOURCE_SHA
 ARG SOURCE_TREE
-LABEL org.opencontainers.image.revision=$SOURCE_SHA org.iagt.git-tree=$SOURCE_TREE
+ARG FRONTEND_BUILD
+LABEL org.opencontainers.image.revision=$SOURCE_SHA org.iagt.git-tree=$SOURCE_TREE \
+      org.iagt.frontend-build=$FRONTEND_BUILD
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 TRANSLATION_AUTOSTART=false
 WORKDIR /app
 RUN --mount=type=bind,source=wheels,target=/wheels \
