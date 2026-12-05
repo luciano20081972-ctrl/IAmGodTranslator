@@ -4,6 +4,8 @@ This candidate uses Tailscale Serve for website identity. Connect the PC or iPho
 
 This release is for disposable staging and independent review first. The real VM, Tailscale version, owner login and UUID mapping, recovery points, and device acceptance still require local evidence. No live Tailscale change or production migration was authorized for creation of this package.
 
+For a qualified image bundle, use [Verified private-owner staging release](VERIFIED-RELEASE.md) to check the exact source and archive, transfer the image privately, and prepare the staging plan.
+
 ## Verify and prepare on Windows
 
 Use PowerShell 7.2+, the existing trusted Windows OpenSSH identity and the pinned SSH host key. Keep host plans and evidence in the existing protected operator directory. Do not enter your account UUID, Tailscale login, DB URL or credentials into this ZIP, GitHub or chat.

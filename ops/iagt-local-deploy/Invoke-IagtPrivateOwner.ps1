@@ -1,7 +1,7 @@
 #requires -Version 7.2
 [CmdletBinding()]
 param(
-    [ValidateSet('VerifyBundle','Preflight','BackupPlan','Backup','LoadImage','Deploy','Verify','Rollback')]
+    [ValidateSet('VerifyBundle','PrepareStaging','Preflight','BackupPlan','Backup','LoadImage','Deploy','Verify','Rollback')]
     [string] $Action = 'Preflight',
     [string] $SshTarget,
     [string] $Plan,
@@ -11,17 +11,28 @@ param(
     [string] $BackupCheckout,
     [string] $BackupEnvironment,
     [string] $BackupScopeManifest,
-    [ValidatePattern('^[a-f0-9]{64}$')] [string] $ApprovedBackupScopeSha256
+    [ValidatePattern('^[a-f0-9]{64}$')] [string] $ApprovedBackupScopeSha256,
+    [string] $BundleDirectory = $PSScriptRoot,
+    [ValidatePattern('^[a-f0-9]{64}$')] [string] $ExpectedManifestSha256,
+    [ValidatePattern('^[a-f0-9]{40}$')] [string] $ReviewedCommit,
+    [ValidatePattern('^[a-f0-9]{40}$')] [string] $ReviewedTree,
+    [ValidatePattern('^[a-f0-9]{64}$')] [string] $ReviewedFrontendBuild,
+    [ValidatePattern('^[1-9][0-9]*$')] [string] $QualificationRun,
+    [string] $OutputPlan
 )
 $ErrorActionPreference = 'Stop'
-$root = $PSScriptRoot
+$root = (Resolve-Path -LiteralPath $BundleDirectory).Path
 
 function Hash-File([string] $Path) {
     (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-foreach ($line in Get-Content -LiteralPath (Join-Path $root 'SHA256SUMS')) {
-    if ($line -cnotmatch '^([a-f0-9]{64})  ([^\\:]+)$') { throw 'Invalid package manifest.' }
+$sums = Join-Path $root 'SHA256SUMS'
+if ($ExpectedManifestSha256 -and (Hash-File $sums) -cne $ExpectedManifestSha256) {
+    throw 'Bundle manifest differs from the independent SHA-256.'
+}
+foreach ($line in Get-Content -LiteralPath $sums) {
+    if ($line -cnotmatch '^([a-f0-9]{64})  ([A-Za-z0-9_./-]+)$') { throw 'Invalid package manifest.' }
     $want, $name = $Matches[1], $Matches[2]
     if ($name.StartsWith('/') -or $name -match '(^|/)[.]{1,2}(/|$)' -or !$seen.Add($name)) {
         throw 'Invalid package member.'
@@ -31,8 +42,51 @@ foreach ($line in Get-Content -LiteralPath (Join-Path $root 'SHA256SUMS')) {
 foreach ($name in @('Invoke-IagtPrivateOwner.ps1','go-live.py','release.json','images/private-owner-linux-amd64.tar.gz')) {
     if (!$seen.Contains($name)) { throw "Missing package member $name." }
 }
-if ($Action -eq 'VerifyBundle') { Write-Host 'Private-owner release package checksums verified.'; exit 0 }
 $release = Get-Content -Raw -LiteralPath (Join-Path $root 'release.json') | ConvertFrom-Json
+$qualified = $release.format -ceq 'iagt-private-owner-staging-v1'
+if ($qualified -or $ExpectedManifestSha256 -or $Action -eq 'PrepareStaging') {
+    if (!$qualified -or !$ExpectedManifestSha256 -or !$ReviewedCommit -or !$ReviewedTree -or !$ReviewedFrontendBuild -or !$QualificationRun) {
+        throw 'Pin the independently obtained manifest hash, reviewed source and qualification run.'
+    }
+    if ($release.repository -cne 'luciano20081972-ctrl/IAmGodTranslator' -or
+        $release.commit -cne $ReviewedCommit -or $release.tree -cne $ReviewedTree -or
+        $release.frontend_build -cne $ReviewedFrontendBuild -or $release.platform -cne 'linux/amd64' -or
+        $release.image -cnotmatch '^sha256:[a-f0-9]{64}$' -or
+        $release.image_tag -cne "iagt-private-owner-staging:${ReviewedCommit}" -or
+        $release.image_archive -cne 'images/private-owner-linux-amd64.tar.gz' -or
+        $release.qualification.head_commit -cne $ReviewedCommit -or
+        [string]$release.qualification.run_id -cne $QualificationRun -or
+        $release.qualification.workflow -cne '.github/workflows/iagt-private-owner.yml' -or
+        (Hash-File (Join-Path $root $release.image_archive)) -cne $release.image_archive_sha256) {
+        throw 'Package identity differs from the reviewed release or qualification run.'
+    }
+}
+if ($Action -eq 'VerifyBundle') { Write-Host 'Private-owner release package checksums verified.'; exit 0 }
+
+if ($Action -eq 'PrepareStaging') {
+    if (!$Plan -or !$OutputPlan) { throw 'Supply the existing staging site plan and a new output path.' }
+    $site = Get-Content -Raw -LiteralPath $Plan | ConvertFrom-Json -AsHashtable
+    if ($site.app -cne 'iagt' -or $site.mode -cne 'owner' -or @($site.services).Count -ne 1 -or
+        $site.services[0] -cnotmatch '^(app|warm)$' -or $site.origin -cnotmatch '^https://[a-z0-9][a-z0-9.-]+[.]ts[.]net(?::[1-9][0-9]{0,4})?$' -or
+        !$site.deploy.images -or !$site.rollback.images -or !$site.postgres.schema) {
+        throw 'Supply the existing private-owner staging plan with its known PostgreSQL and rollback identities.'
+    }
+    $site.release = $release.commit
+    $site.tree = $release.tree
+    $site.image_id = $release.image
+    $site.deploy.images[$site.services[0]] = $release.image
+    $site.deploy.config_sha256 = 'REVIEW_REQUIRED'
+    $site.image_receipt = 'REVIEW_REQUIRED'
+    $site.staged_test_receipt = 'REVIEW_REQUIRED'
+    $site.restore_receipt = 'REVIEW_REQUIRED'
+    $path = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($OutputPlan)
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($site | ConvertTo-Json -Depth 15) + "`n")
+    $stream = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+    try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+    Write-Host 'Local staging draft prepared. Recheck the resolved Compose identity and receipts before approval.'
+    Write-Host "Draft plan SHA-256 $(Hash-File $path)"
+    exit 0
+}
 
 if ($Action -in @('BackupPlan','Backup')) {
     if (!$BackupCheckout -or !$BackupEnvironment -or !$BackupScopeManifest) { throw 'Use the existing scoped backup checkout and manifests.' }
