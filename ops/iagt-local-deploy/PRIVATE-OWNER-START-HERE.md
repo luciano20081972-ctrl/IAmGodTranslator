@@ -32,7 +32,40 @@ Check both observed routes before cutover:
 - Private mode requires an online Tailnet connection. Prior browser location, bookmark and preference keys are retained. The app stops serving a cached private library and retires its previous app-shell worker. Close old tabs on shared devices before cutover. Use a clean Safari or Windows profile for the first privacy acceptance.
 - Test the bundled Companion on Windows with **Enable Admin via Tailscale** and a denied protected request after signing out. Keep manual bearer and password options for approved compatibility deployments.
 - Test Windows Chromium and a physical iPhone on the exact HTTPS route. On the iPhone, check portrait/landscape, reading layout, touch targets, themes, progress and Reference authorization. Desktop emulation is not physical iPhone acceptance.
-- Existing translation cost estimates and budgets, manual execution and edition approval remain required. Do not run a paid or destructive action during acceptance.
+- Verify translation estimation and queue creation without provider access during ordinary staging acceptance. A one-chapter paid acceptance test requires separate approval.
+
+## Separately approved one-chapter translation acceptance
+
+1. Keep `TRANSLATION_AUTOSTART=false`. Pin the approved source commit, tree, frontend build and image digest in the existing staging plan. Use the current private HTTPS route, the restored PostgreSQL schema and the reviewed app or warm service. Keep the previous image and Compose configuration for rollback.
+2. With the approved staging image running, use the existing Compose project and file list. Set `service` to the reviewed `app` or `warm` service. Run both checks using the existing protected DB mount. The connection value stays inside the container. Exit 2 identifies missing queue columns or unsafe sequence state. Stop on any nonzero result. Sequence checks are read-only, cover application backup tables with PostgreSQL-owned ID sequences, and should run while fixture writes are idle. Any database repair requires separate approval.
+
+   ```sh
+   docker compose exec -T "$service" sh -ec '
+     IFS= read -r DATABASE_URL < /run/secrets/iagt_database_url || test -n "$DATABASE_URL"
+     test -n "$DATABASE_URL"
+     export DATABASE_URL
+     python tools/prepare_translation_queue.py
+     python tools/prepare_translation_queue.py --check-sequences
+   '
+   ```
+
+3. Use the existing secret manager to provide the approved OpenAI project credential as a regular protected file (for example, root:10000, mode 0640). Add the following read-only bind to the single staging service in the reviewed private Compose override. Set `IAGT_OWNER_OPENAI_KEY_FILE` to the absolute host **path** in the private operator environment. The key value stays in the mounted file. Apply only the reviewed service through the existing app-image update procedure.
+
+   ```yaml
+   services:
+     app: # Use warm here if that is the reviewed staging service.
+       volumes:
+         - type: bind
+           source: ${IAGT_OWNER_OPENAI_KEY_FILE:?set the protected host file path}
+           target: /run/secrets/iagt_openai_api_key
+           read_only: true
+           bind:
+             create_host_path: false
+   ```
+
+4. On the private HTTPS site, enable administrator mode, open a synthetic or authorized chapter with existing English, and select **Retranslate**. Choose exactly one chapter and the approved model. Disable Reference input unless approved. Use one worker and zero retries. Review the estimate and set both total and per-chapter caps within the separately approved spend. Launch the job and verify it remains queued with zero attempts.
+5. In **Jobs**, choose **Run translation** and confirm the displayed caps. Verify one attempt, the expected model and recorded cost, a new review edition, and unchanged Original and active English. Leave the new edition inactive unless its activation is separately accepted. Refresh the job status before any retry. A restarted app, Requeue, or Retry Failed requires a fresh **Run translation** confirmation. Automatic retries within a confirmed run use the same caps. **Stop** prevents further claims and discards any result that arrives after cancellation. Requests already sent may still be billed by OpenAI, even if IAGT records no saved usage for them.
+6. On any mismatch, stop the test job and keep diagnostics free of keys and content. To remove provider access, revert the reviewed secret mount under the approved rollback scope. Use the previous pinned staging image and retained Compose files if the application update must be reverted. The execution path adds no database schema changes. Keep the restored library and any saved review edition.
 
 ## Back up, approve, cut over
 

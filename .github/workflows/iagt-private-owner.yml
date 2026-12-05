@@ -2,7 +2,7 @@ name: IAGT private-owner HTTPS and PostgreSQL 18
 
 on:
   pull_request:
-    branches: [codex/iagt-local-deploy-prep]
+    branches: [codex/iagt-local-deploy-prep, codex/iagt-continuous-delivery-integration-01]
     paths: ['IAmGodTranslator_Render_Deploy/**', 'GodTranslator_Desktop_Companion/**', 'ops/iagt-local-deploy/**', '.github/workflows/iagt-private-owner.yml']
 
 permissions:
@@ -52,3 +52,5 @@ jobs:
           python IAmGodTranslator_Render_Deploy/tools/qa_private_owner.py
           python IAmGodTranslator_Render_Deploy/tools/qa_native_auth.py
           python ops/iagt-local-deploy/tests/check_owner.py
+      - name: Verify owner-approved translation with a mocked provider
+        run: python IAmGodTranslator_Render_Deploy/tools/qa_owner_translation_execution.py

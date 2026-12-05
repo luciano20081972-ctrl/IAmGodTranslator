@@ -215,7 +215,7 @@ def api_tests(directory, port, origin, user_id, db):
           "socket peer, alternate proxy, spoofing, CSRF, admin revocation, expiry and legacy/native denial")
 
 
-def browsers(origin, port, chromium):
+def browsers(origin, port, chromium, job_id):
     with sync_playwright() as manager, manager.chromium.launch(executable_path=chromium, args=[
         "--no-sandbox","--no-proxy-server",f"--host-resolver-rules=MAP {HOST} 127.0.0.1:{port}",
     ]) as browser:
@@ -240,6 +240,20 @@ def browsers(origin, port, chromium):
                 expect(switch).to_have_attribute("aria-pressed","true")
                 page.reload()
                 expect(switch).to_have_attribute("aria-pressed","true")
+                page.goto(origin+f"/#/jobs/{job_id}")
+                run_translation=page.get_by_role("button",name="Run translation",exact=True).first
+                expect(run_translation).to_be_visible()
+                run_translation.press("Enter")
+                spending=page.get_by_role("dialog",name="Run translation with OpenAI?")
+                expect(spending).to_contain_text("Maximum total USD 0.05, maximum per chapter USD 0.01")
+                cancel=spending.get_by_role("button",name="Cancel")
+                expect(cancel).to_be_focused()
+                cancel.press("Escape")
+                expect(spending).to_have_count(0)
+                expect(run_translation).to_be_focused()
+                run_translation.press("Enter")
+                spending.get_by_role("button",name="Approve and run").press("Enter")
+                expect(page.get_by_text("The protected OpenAI credential is unavailable.",exact=False)).to_be_visible()
                 page.goto(origin+"/#/admin")
                 expect(page.get_by_role("button",name="Exit Admin Mode",exact=True).last).to_be_visible()
                 page.get_by_role("button",name="Exit Admin Mode",exact=True).last.click()
@@ -248,7 +262,7 @@ def browsers(origin, port, chromium):
                 expect(page.get_by_text("Prior translation fixture", exact=False).first).to_be_visible()
                 assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
                 assert not outside and not errors
-    print(f"PASS 1280px and 390px Chromium at {origin}, zero password fields, keyboard elevation, reload, exit and unboxed Reader path")
+    print(f"PASS 1280px and 390px Chromium at {origin}, keyboard elevation and spending confirmation, missing credential, reload, exit and unboxed Reader path")
 
 
 def run():
@@ -267,7 +281,8 @@ def run():
     db.save_user_preferences(user_id,{"accent":"red","readerTone":"paper"})
     db.save_bookmark(user_id,"owner-fixture",1)
     db.save_reading_progress(user_id,"owner-fixture",1,"english",42)
-    pending=db.create_translation_job("owner-fixture",[1],{"model":"gpt-6-luna"})
+    pending=db.create_translation_job("owner-fixture",[1],{"model":"gpt-6-luna","only_untranslated":False,
+                                                         "max_total_budget":0.05,"max_per_chapter_budget":0.01})
     before=fingerprint(db)
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -282,8 +297,9 @@ def run():
             for origin in (f"https://{HOST}", f"https://{HOST}:8444"):
                 with fixture_process(root, allow, schema, url, origin) as port:
                     api_tests(root,port,origin,user_id,db)
-                    browsers(origin,port,os.environ["IAGT_AUTH_FIXTURE_CHROMIUM"])
+                    browsers(origin,port,os.environ["IAGT_AUTH_FIXTURE_CHROMIUM"],pending["id"])
                     assert db.translation_job(str(pending["id"]))["status"]=="queued"
+                    assert db.translation_job(str(pending["id"]))["items"][0]["attempts"]==0
                     assert fingerprint(db)==before
     finally:
         with psycopg.connect(url,autocommit=True) as connection:

@@ -2216,12 +2216,13 @@ class Database:
         payload["health"] = job_health(payload, payload["activity"], payload["items"])
         return payload
 
-    def set_job_status(self, job_id: str, status: str) -> dict[str, Any]:
+    def set_job_status(self, job_id: str, status: str, *, allowed_statuses: tuple[str, ...] = ()) -> dict[str, Any]:
         now = utc_now()
         with self.connect() as conn:
+            status_filter = f" AND status IN ({','.join('?' for _ in allowed_statuses)})" if allowed_statuses else ""
             conn.execute(
-                f"UPDATE {self.table('translation_jobs')} SET status = ?, updated_at = ?, finished_at = CASE WHEN ? IN ('completed','failed','cancelled') THEN ? ELSE finished_at END WHERE id = ?",
-                (status, now, status, now, job_id),
+                f"UPDATE {self.table('translation_jobs')} SET status = ?, updated_at = ?, finished_at = CASE WHEN ? IN ('completed','failed','cancelled') THEN ? ELSE finished_at END WHERE id = ?{status_filter}",
+                (status, now, status, now, job_id, *allowed_statuses),
             )
             if status == "cancelled":
                 conn.execute(
@@ -2235,9 +2236,13 @@ class Database:
                 )
         return self.translation_job(job_id) or {}
 
-    def retry_failed_items(self, job_id: str) -> dict[str, Any]:
+    def retry_failed_items(self, job_id: str, *, failed_only: bool = False) -> dict[str, Any]:
         now = utc_now()
         with self.connect() as conn:
+            if failed_only:
+                job = self._lock_translation_job(conn, job_id)
+                if job is None or job["status"] != "failed":
+                    return self._translation_job(conn, job_id) or {}
             conn.execute(
                 f"""
                 UPDATE {self.table('translation_job_items')}

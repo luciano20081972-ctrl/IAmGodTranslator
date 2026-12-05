@@ -12,7 +12,7 @@ COPY --from=website app ./app
 COPY --from=website config ./config
 COPY --from=website static ./static
 COPY --from=website templates ./templates
-COPY --from=website tools/enroll_local_account.py ./tools/enroll_local_account.py
+COPY --from=website tools/enroll_local_account.py tools/prepare_translation_queue.py ./tools/
 RUN chmod -R a+rX /app
 USER 10000:10000
 CMD ["python", "-m", "app.owner_server"]

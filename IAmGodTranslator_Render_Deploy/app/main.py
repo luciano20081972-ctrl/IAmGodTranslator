@@ -8,8 +8,10 @@ import hmac
 import io
 import json
 import logging
+import math
 import os
 import random
+import stat
 import tempfile
 import threading
 import time
@@ -47,6 +49,7 @@ FRONTEND_BUILD_ID = (ROOT / "config/frontend_build_id").read_text(encoding="asci
 BUILD_MARKER = os.getenv("IAGT_BUILD_MARKER") or FRONTEND_BUILD_ID
 ADMIN_PASSWORD_SECRET_FILE = "/run/secrets/admin_password"
 ADMIN_SESSION_SECRET_FILE = "/run/secrets/admin_session_secret"
+OWNER_OPENAI_KEY_FILE = "/run/secrets/iagt_openai_api_key"
 SESSION_COOKIE = "gt_admin_session"
 SESSION_TTL_SECONDS = 60 * 60 * 12
 LOGGER = logging.getLogger(__name__)
@@ -100,16 +103,27 @@ class TranslationRunner:
         for job_id in self.store.runnable_translation_job_ids():
             self.start(job_id)
 
-    def start(self, job_id: str, mock: bool = False) -> None:
-        if not mock and (os.getenv("TRANSLATION_AUTOSTART") or "true").lower() in {"0", "false", "no"}:
-            return
+    def active(self, job_id: str) -> bool:
         with self._lock:
-            thread = self._threads.get(job_id)
-            if thread and thread.is_alive():
-                return
+            return job_id in self._threads
+
+    def start(self, job_id: str, mock: bool = False, *, owner_approved: bool = False) -> bool:
+        if native_auth.mode() == "owner":
+            if not owner_approved or mock:
+                return False
+        elif not mock and (os.getenv("TRANSLATION_AUTOSTART") or "true").lower() in {"0", "false", "no"}:
+            return False
+        with self._lock:
+            if job_id in self._threads:
+                return False
             thread = threading.Thread(target=self._run_thread, args=(job_id, mock), name=f"gt-translation-{job_id[:8]}", daemon=True)
             self._threads[job_id] = thread
-            thread.start()
+            try:
+                thread.start()
+            except Exception:
+                self._threads.pop(job_id)
+                raise
+            return True
 
     def _run_thread(self, job_id: str, mock: bool) -> None:
         try:
@@ -1540,13 +1554,18 @@ def review_job_edition(job_id: uuid.UUID, chapter_number: int, _: None = Depends
 
 @app.post("/api/translation/jobs/{job_id}/pause")
 def pause_translation_job(job_id: str, _: None = Depends(require_translator)) -> dict[str, object]:
-    return {"ok": True, "job": database.set_job_status(job_id, "paused")}
+    allowed = ("queued", "running") if native_auth.mode() == "owner" else ()
+    return {"ok": True, "job": database.set_job_status(job_id, "paused", allowed_statuses=allowed)}
 
 
 @app.post("/api/translation/jobs/{job_id}/resume")
 def resume_translation_job(job_id: str, _: None = Depends(require_translator)) -> dict[str, object]:
-    job = database.set_job_status(job_id, "queued")
-    translation_runner.start(job_id)
+    if native_auth.mode() == "owner":
+        ensure_owner_worker_idle(job_id)
+        job = database.set_job_status(job_id, "queued", allowed_statuses=("paused",))
+    else:
+        job = database.set_job_status(job_id, "queued")
+        translation_runner.start(job_id)
     return {"ok": True, "job": job}
 
 
@@ -1557,15 +1576,56 @@ def stop_translation_job(job_id: str, _: None = Depends(require_translator)) -> 
 
 @app.post("/api/translation/jobs/{job_id}/retry-failed")
 def retry_failed(job_id: str, _: None = Depends(require_translator)) -> dict[str, object]:
-    job = database.retry_failed_items(job_id)
-    translation_runner.start(job_id)
+    if native_auth.mode() == "owner":
+        ensure_owner_worker_idle(job_id)
+        job = database.retry_failed_items(job_id, failed_only=True)
+    else:
+        job = database.retry_failed_items(job_id)
+        translation_runner.start(job_id)
     return {"ok": True, "job": job}
 
 
+def ensure_owner_worker_idle(job_id: str) -> None:
+    if translation_runner.active(job_id):
+        raise HTTPException(409, "A translation worker is still active for this job. Refresh the job and try again.")
+
+
 @app.post("/api/translation/jobs/{job_id}/run-next")
-def run_next_translation(job_id: str, mock: bool = Query(False), _: None = Depends(require_translator)) -> dict[str, object]:
-    translation_runner.start(job_id, mock=mock)
-    return {"ok": True, "job": database.translation_job(job_id) or {"id": job_id}}
+def run_next_translation(job_id: str, mock: bool = Query(False), approval: dict[str, Any] = Body(default={}),
+                         _: None = Depends(require_translator)) -> dict[str, object]:
+    if native_auth.mode() != "owner":
+        translation_runner.start(job_id, mock=mock)
+        return {"ok": True, "job": database.translation_job(job_id) or {"id": job_id}}
+
+    if mock or approval.get("approve_spend") is not True:
+        raise HTTPException(400, "Confirm provider spending for this job before running it.")
+    try:
+        job_id = str(uuid.UUID(job_id))
+    except ValueError as exc:
+        raise HTTPException(404, "translation_job_not_found") from exc
+    job = database.translation_job(job_id)
+    if job is None:
+        raise HTTPException(404, "translation_job_not_found")
+    if job["status"] not in {"queued", "running"}:
+        raise HTTPException(409, "Only a queued or interrupted translation job can be run.")
+    if job["settings"].get("bounded_budget") is not True or any(
+        cap is None or not math.isfinite(cap) or cap <= 0
+        for cap in (job["max_total_budget"], job["max_per_chapter_budget"])
+    ):
+        raise HTTPException(409, "Set a finite total and per-chapter budget by creating a new job.")
+    if any(type(approval.get(name)) not in (int, float) or approval[name] != job[name]
+           for name in ("max_total_budget", "max_per_chapter_budget")):
+        raise HTTPException(409, "Budget confirmation does not match the job. Refresh and confirm the current limits.")
+    if not owner_openai_key():
+        raise HTTPException(503, "The protected OpenAI credential is unavailable. Ask the operator to check the staging secret mount.")
+    try:
+        started = translation_runner.start(job_id, owner_approved=True)
+    except Exception as exc:
+        LOGGER.error("Owner translation scheduler unavailable job_id=%s error_type=%s", job_id, exc.__class__.__name__)
+        raise HTTPException(503, "The translation worker could not start. The saved job remains available.") from exc
+    if not started:
+        raise HTTPException(409, "Translation is already running for this job.")
+    return {"ok": True, "started": True, "job": job}
 
 
 @app.get("/api/novels/{novel_id}/recovery/reference")
@@ -2371,6 +2431,22 @@ def async_openai_client() -> Any:
     return _async_openai_client
 
 
+def owner_openai_key() -> str:
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(OWNER_OPENAI_KEY_FILE, flags), "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o027 or info.st_size > 4096:
+                return ""
+            data = handle.read(4097)
+            if len(data) > 4096:
+                return ""
+            key = data.decode("ascii").rstrip("\r\n")
+    except (OSError, UnicodeError):
+        return ""
+    return key if key and key.isprintable() and not any(char.isspace() for char in key) else ""
+
+
 def openai_client() -> Any:
     global _openai_client, _openai_key
     api_key = os.getenv("OPENAI_API_KEY")
@@ -2421,10 +2497,17 @@ async def openai_translator_async(original: str, reference: str | None, settings
     prompt_build_seconds = time.perf_counter() - prompt_started
     provider_started_at = datetime.now(UTC).isoformat()
     provider_started = time.perf_counter()
-    response = await asyncio.wait_for(
-        async_openai_client().responses.create(**request),
-        timeout=provider_timeout_seconds(settings),
-    )
+    timeout = provider_timeout_seconds(settings)
+    if native_auth.mode() == "owner":
+        from openai import AsyncOpenAI
+
+        key = owner_openai_key()
+        if not key:
+            raise RuntimeError("Translation provider unavailable")
+        async with AsyncOpenAI(api_key=key, base_url="https://api.openai.com/v1", max_retries=0) as client:
+            response = await asyncio.wait_for(client.responses.create(**request), timeout=timeout)
+    else:
+        response = await asyncio.wait_for(async_openai_client().responses.create(**request), timeout=timeout)
     result = translation_provider_result(response, pricing)
     result["metrics"] = {
         **metrics,
@@ -2463,8 +2546,10 @@ def compact_exception(exc: Exception) -> str:
     response = getattr(exc, "response", None)
     status = status or getattr(response, "status_code", None)
     prefix = f"{exc.__class__.__name__}"
-    if status:
+    if isinstance(status, int):
         prefix += f" {status}"
+    if native_auth.mode() == "owner":
+        return prefix
     return f"{prefix}: {str(exc) or exc.__class__.__name__}"[:800]
 
 
