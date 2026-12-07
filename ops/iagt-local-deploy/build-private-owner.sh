@@ -28,13 +28,14 @@ tag="iagt-private-owner-staging:$sha"
 docker buildx build --platform linux/amd64 --load --tag "$tag" \
   --build-arg "SOURCE_SHA=$sha" --build-arg "SOURCE_TREE=$tree" --build-arg "FRONTEND_BUILD=$build" \
   --build-context "website=$website" --file "$ops/private-owner.Dockerfile" "$work/context"
-image=$(docker image inspect --format '{{.Id}}' "$tag")
 archive="$out/images/private-owner-linux-amd64.tar.gz"
 docker image save "$tag" | gzip -n > "$archive"
 docker image rm "$tag" >/dev/null
 docker image load --input "$archive"
-identity=$(docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}} {{.Config.User}} {{index .Config.Labels "org.opencontainers.image.revision"}} {{index .Config.Labels "org.iagt.git-tree"}} {{index .Config.Labels "org.iagt.frontend-build"}}' "$tag")
-test "$identity" = "$image linux/amd64 10000:10000 $sha $tree $build"
+proof=$(python "$ops/owner-operator.py" --build-proof "$archive" "$tag" "$sha" "$tree" "$build")
+image=$(python -c 'import json,sys; print(json.load(sys.stdin)["config_digest"])' <<< "$proof")
+store_id=$(python -c 'import json,sys; print(json.load(sys.stdin)["store_id"])' <<< "$proof")
+test "$(docker image inspect --format '{{.Config.User}}' "$tag")" = "10000:10000"
 
 # Both containers have only loopback. The mount carries a disposable PostgreSQL Unix socket.
 chmod a+r "$ops/tests/rehearse_image.py"
@@ -47,10 +48,10 @@ timeout 110 docker run --rm --network none --read-only --cap-drop ALL \
   --security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,noexec,mode=1777,size=48m \
   --mount "type=volume,src=$pg,dst=/run/fixture-postgres,readonly" \
   --mount "type=bind,src=$ops/tests/rehearse_image.py,dst=/rehearse_image.py,readonly" \
-  -e "RENDER_GIT_COMMIT=$sha" "$image" python /rehearse_image.py "$sha" "$build"
+  -e "RENDER_GIT_COMMIT=$sha" "$store_id" python /rehearse_image.py "$sha" "$build"
 
 # Assemble the existing private-owner launcher bundle, without build caches, secret files, or fixture state.
-for file in Invoke-IagtPrivateOwner.ps1 OPERATOR-RECEIPTS.md go-live.py compose.private-owner.yaml private-owner.plan.example.json; do
+for file in Invoke-IagtPrivateOwner.ps1 OPERATOR-RECEIPTS.md go-live.py owner-operator.py owner-credential.py compose.private-owner.yaml private-owner.plan.example.json; do
   cp "$ops/$file" "$out/$file"
 done
 cp "$ops/PRIVATE-OWNER-START-HERE.md" "$out/START-HERE.md"

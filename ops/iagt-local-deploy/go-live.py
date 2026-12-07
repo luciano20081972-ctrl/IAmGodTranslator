@@ -10,6 +10,7 @@ import re
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -172,10 +173,11 @@ def load_compose(plan, stage):
     for service in plan["services"]:
         settings = model["services"][service]
         image = json.loads(run([*DOCKER, "image", "inspect", "--", settings["image"]], "Local image inspection"))[0]
-        require(image["Id"] == spec["images"][service], "Local image differs from the approved image ID.")
+        approved = plan.get("_store_id", spec["images"][service]) if stage == "deploy" else spec["images"][service]
+        require(image["Id"] == approved, "Local image differs from the independently verified image ID.")
         if stage == "deploy":
             owner_release = plan.get("mode") == "owner"
-            expected_id = plan["image_id"] if owner_release else IMAGE_ID
+            expected_id = plan.get("_store_id", plan["image_id"]) if owner_release else IMAGE_ID
             require(image["Id"] == expected_id and image["Os"] == "linux" and image["Architecture"] == "amd64",
                     "Candidate is not the qualified Linux/AMD64 image.")
             if owner_release:
@@ -208,6 +210,15 @@ def check_settings(plan, service, model, name):
             "Use the protected mounts without environment overrides.")
     if owner_release:
         check_owner_settings(plan, service, env, secret_file)
+        if plan.get("provider_credential_file"):
+            import owner_operator
+            require(not env.get("OPENAI_API_KEY") and
+                    secret_file("iagt_openai_api_key") == plan["provider_credential_file"],
+                    "Pin the protected read-only provider credential mount.")
+            try:
+                owner_operator.protected_credential(plan["provider_credential_file"])
+            except owner_operator.Refused as error:
+                raise Stop(str(error)) from None
     else:
         require(all(secret_file(key) == path for key, path in SECRETS.items()), "Restore the existing administrator mounts.")
     target = secret_file("iagt_database_url")
@@ -235,7 +246,7 @@ def check_settings(plan, service, model, name):
 
 def unique_object(pairs):
     result = dict(pairs)
-    require(len(result) == len(pairs), "Duplicate owner allowlist key.")
+    require(len(result) == len(pairs), "Duplicate JSON field.")
     return result
 
 
@@ -313,7 +324,8 @@ def current_ids(plan, command, spec):
         identifier = run([*command, "ps", "-q", name], "Compose running service")
         item = inspect_container(identifier)
         state = item["State"]
-        require(state["Running"] and item["Image"] == spec["images"][name]
+        expected = plan.get("_store_ids", [spec["images"][name]]) if spec is plan["deploy"] else [spec["images"][name]]
+        require(state["Running"] and item["Image"] in expected
                 and (state.get("Health") or {}).get("Status", "healthy") == "healthy",
                 "A service failed the image, running, or container-health check.")
         ids.append(identifier)
@@ -386,6 +398,10 @@ def preflight(plan):
             require(not sibling and not re.fullmatch(r"/(?:iamgodtranslator|iagt)(?:[-_.](?:app|warm|web|primary))?",
                                                      candidate["Name"], re.I),
                     "Stop other IAGT instances through the separately approved cutover plan.")
+    preflight_evidence(plan, receipts)
+
+
+def preflight_evidence(plan, receipts):
     require(all(hash_id(plan[key]) and plan[key] != "0" * 64 for key in receipts),
             "Pin all required signed-off operator evidence digests.")
     floor = plan["minimum_memory_mib"]
@@ -412,6 +428,36 @@ def retire(plan, active):
         require(not inspect_container(identifier)["State"]["Running"], "Redundant application container still running.")
 
 
+def owner_extension(plan, action):
+    import owner_operator
+
+    try:
+        if action not in {"Rollback", "RollbackFailed"} or not plan.get("direct"):
+            proof = owner_operator.image_metadata(plan, DOCKER, load=action == "ImportImage")
+            emit(proof)
+            plan["_store_id"] = proof["store_id"]
+            plan["_store_ids"] = proof["accepted_image_ids"]
+        if action in {"VerifyImage", "ImportImage"}:
+            return True
+        if plan.get("direct"):
+            require(plan["prior_serve_proxy"] == "unix:" + OWNER_SOCKET, "Direct replacement requires the same private route.")
+            if action in {"Deploy", "Rollback", "RollbackFailed"}:
+                require(plan["rollback_same_database_compatible"] is True
+                        and re.fullmatch(r"[a-f0-9]{40}", plan["rollback_expected_commit"])
+                        and hash_id(plan["rollback_expected_build"]), "Pin the previous same-database healthy owner release.")
+            if action == "Deploy":
+                preflight_evidence(plan, ["backup_receipt", "restore_receipt", "data_authority_receipt",
+                                          "rollback_receipt", "image_receipt", "ingress_receipt", "staged_test_receipt"])
+            pg_check(plan)
+            owner_operator.direct_release(sys.modules[__name__], plan, action, plan.get("_store_id"))
+            return True
+        return False
+    except owner_operator.Refused as error:
+        raise Stop(str(error)) from None
+    except (tarfile.TarError, EOFError):
+        raise Stop("Reviewed image archive could not be read.") from None
+
+
 def main():
     action = sys.argv[1]
     if action == "Inspect":
@@ -420,18 +466,22 @@ def main():
             pid, tick = serve_identity()
             emit({"tailscaled_pid": pid, "tailscaled_start_ticks": tick})
         return
-    plan = json.loads(base64.b64decode(sys.argv[2], validate=True))
+    plan = json.loads(base64.b64decode(sys.argv[2], validate=True).decode("utf-8-sig"), object_pairs_hook=unique_object)
     app = plan["app"]
     owner_release = plan.get("mode") == "owner"
     if owner_release:
-        require(action in {"Check", "Deploy", "Verify", "Rollback"}
+        require(app == "iagt" and action in {"Check", "Deploy", "Verify", "Rollback", "RollbackFailed", "VerifyImage", "ImportImage"}
                 and re.fullmatch(r"[a-f0-9]{40}", plan["release"])
                 and re.fullmatch(r"[a-f0-9]{40}", plan["tree"])
                 and re.fullmatch(r"sha256:[a-f0-9]{64}", plan["image_id"]), "Out-of-scope owner release or action.")
-        owner_route(plan, action)
+        owner_route(plan, "Deploy" if plan.get("direct") else action if action not in {"VerifyImage", "ImportImage"} else "Check")
     else:
         require(app == "iagt" and plan["release"] == IAGT, "Out-of-scope release.")
     require(plan["machine_sha256"] == machine_id() and private_ingress(), "Host identity or private ingress check failed.")
+    if owner_release and (plan.get("archive_path") or plan.get("direct") or action in {"VerifyImage", "ImportImage"}):
+        if owner_extension(plan, action):
+            return
+    require(action != "RollbackFailed", "Immediate recovery is only available for direct replacements.")
     services = plan["services"]
     require(services in (["app"], ["warm"]),
             "Application service set differs from the workflow.")
@@ -446,7 +496,8 @@ def main():
             for service in services:
                 identifier = run([*old, "ps", "--all", "-q", service], "Locate approved rollback service")
                 current = inspect_container(identifier)
-                require(current["Image"] in {plan["deploy"]["images"][service], plan["rollback"]["images"][service]},
+                expected = {*plan.get("_store_ids", [plan["deploy"]["images"][service]]), plan["rollback"]["images"][service]}
+                require(current["Image"] in expected,
                         "Unexpected serving image. Stop for local review.")
         rollout(old, services)
         current_ids(plan, old, plan["rollback"])

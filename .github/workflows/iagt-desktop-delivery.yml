@@ -78,10 +78,15 @@ jobs:
           python ops/iagt-desktop-update/build.py "$env:RUNNER_TEMP/out"
           if ($LASTEXITCODE -ne 0) { throw 'Windows release build failed' }
       - name: Verify private-owner staging bundle handling on Windows
-        if: github.base_ref == 'codex/iagt-owner-translation-execution'
+        if: github.base_ref == 'codex/iagt-owner-translation-execution' || github.base_ref == 'codex/iagt-verified-release-artifact'
         run: |
           python ops/iagt-local-deploy/tests/check_release_bundle.py
           if ($LASTEXITCODE -ne 0) { throw 'Private-owner staging bundle verification failed' }
+      - name: Verify Windows credential argument transport and HTTPS rollback
+        if: github.base_ref == 'codex/iagt-verified-release-artifact'
+        run: |
+          python ops/iagt-local-deploy/tests/check_owner_ssh.py
+          if ($LASTEXITCODE -ne 0) { throw 'Private-owner operator regression failed' }
       - name: Install the package and ensure retained data is unmodified
         run: |
           $archive = Get-ChildItem "$env:RUNNER_TEMP/out" -Filter '*.zip' | Select-Object -First 1
