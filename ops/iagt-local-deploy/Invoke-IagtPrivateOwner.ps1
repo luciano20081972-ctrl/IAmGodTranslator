@@ -1,12 +1,13 @@
 #requires -Version 7.2
 [CmdletBinding()]
 param(
-    [ValidateSet('VerifyBundle','PrepareStaging','Preflight','BackupPlan','Backup','LoadImage','Deploy','Verify','Rollback')]
+    [ValidateSet('VerifyBundle','PrepareStaging','Preflight','BackupPlan','Backup','LoadImage','VerifyImage','ImportImage',
+                 'CredentialStatus','InstallCredential','Deploy','Verify','Rollback')]
     [string] $Action = 'Preflight',
     [string] $SshTarget,
     [string] $Plan,
     [string] $ReceiptDirectory,
-    [ValidateSet('Deploy','Rollback')] [string] $ApprovedAction,
+    [ValidateSet('Deploy','Rollback','ImportImage','InstallCredential')] [string] $ApprovedAction,
     [ValidatePattern('^[a-f0-9]{64}$')] [string] $ApprovedPlanSha256,
     [string] $BackupCheckout,
     [string] $BackupEnvironment,
@@ -19,7 +20,8 @@ param(
     [ValidatePattern('^[a-f0-9]{64}$')] [string] $ReviewedFrontendBuild,
     [ValidatePattern('^[1-9][0-9]*$')] [string] $QualificationRun,
     [ValidatePattern('^[1-9][0-9]*$')] [string] $QualificationAttempt,
-    [string] $OutputPlan
+    [string] $OutputPlan,
+    [string] $RemoteArchive
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath $BundleDirectory).Path
@@ -69,16 +71,27 @@ if ($Action -eq 'VerifyBundle') { Write-Host 'Private-owner release package chec
 if ($Action -eq 'PrepareStaging') {
     if (!$Plan -or !$OutputPlan) { throw 'Supply the existing staging site plan and a new output path.' }
     $site = Get-Content -Raw -LiteralPath $Plan | ConvertFrom-Json -AsHashtable
-    if ($site.app -cne 'iagt' -or $site.mode -cne 'owner' -or @($site.services).Count -ne 1 -or
-        $site.services[0] -cnotmatch '^(app|warm)$' -or $site.origin -cnotmatch '^https://[a-z0-9][a-z0-9.-]+[.]ts[.]net(?::[1-9][0-9]{0,4})?$' -or
-        !$site.deploy.images -or !$site.rollback.images -or !$site.postgres.schema) {
+    if ($site.app -cne 'iagt' -or $site.mode -cne 'owner' -or
+        $site.origin -cnotmatch '^https://[a-z0-9][a-z0-9.-]+[.]ts[.]net(?::[1-9][0-9]{0,4})?$' -or
+        !$site.postgres.schema -or (!$site.direct -and (@($site.services).Count -ne 1 -or
+        $site.services[0] -cnotmatch '^(app|warm)$' -or !$site.deploy.images -or !$site.rollback.images))) {
         throw 'Supply the existing private-owner staging plan with its known PostgreSQL and rollback identities.'
     }
     $site.release = $release.commit
     $site.tree = $release.tree
     $site.image_id = $release.image
-    $site.deploy.images[$site.services[0]] = $release.image
-    $site.deploy.config_sha256 = 'REVIEW_REQUIRED'
+    if (!$site.direct) {
+        $site.deploy.images[$site.services[0]] = $release.image
+        $site.deploy.config_sha256 = 'REVIEW_REQUIRED'
+    } elseif (!$RemoteArchive -and !$site.archive_path) {
+        throw 'Pin the path of the already transferred staging archive.'
+    }
+    if ($RemoteArchive) { $site.archive_path = $RemoteArchive }
+    if ($site.archive_path) {
+        $site.archive_sha256 = $release.image_archive_sha256
+        $site.image_tag = $release.image_tag
+        $site.frontend_build = $release.frontend_build
+    }
     $site.image_receipt = 'REVIEW_REQUIRED'
     $site.staged_test_receipt = 'REVIEW_REQUIRED'
     $site.restore_receipt = 'REVIEW_REQUIRED'
@@ -111,6 +124,16 @@ if ($Action -eq 'LoadImage') {
     $endpoint = & docker context inspect desktop-linux --format '{{.Endpoints.docker.Host}}'
     if ($LASTEXITCODE -ne 0 -or $endpoint -ne 'npipe:////./pipe/dockerDesktopLinuxEngine') {
         throw 'Import the image into local Windows Docker Desktop only.'
+    }
+    if ($qualified) {
+        $spec = @{
+            image_tag = $release.image_tag; image_id = $release.image; release = $release.commit
+            archive_sha256 = $release.image_archive_sha256; tree = $release.tree; frontend_build = $release.frontend_build
+            archive_path = (Join-Path $root $release.image_archive)
+        } | ConvertTo-Json -Compress
+        & python (Join-Path $PSScriptRoot 'owner-operator.py') $spec
+        if ($LASTEXITCODE -ne 0) { throw 'Image import or content verification failed.' }
+        exit 0
     }
     & docker --context desktop-linux load --input (Join-Path $root 'images/private-owner-linux-amd64.tar.gz')
     if ($LASTEXITCODE -ne 0) { throw 'Image import failed.' }
@@ -149,6 +172,19 @@ if ($operation -ne 'Inspect') {
         throw 'Pin one exact existing private HTTPS origin.'
     }
     Write-Host "Plan SHA-256 $hash"
+    if ($site.direct -or $site.archive_path -or $Action -in @('VerifyImage','ImportImage','CredentialStatus','InstallCredential')) {
+        if (!$qualified) { throw 'Use the independently verified staging bundle and release pins.' }
+        if (($site.direct -or $site.archive_path -or $Action -in @('VerifyImage','ImportImage')) -and
+            ($site.archive_path -cnotmatch '^/[A-Za-z0-9_./-]+$' -or $site.archive_path -match '(^|/)[.]{1,2}(/|$)' -or
+             $site.archive_sha256 -cne $release.image_archive_sha256 -or
+             $site.image_tag -cne $release.image_tag -or $site.frontend_build -cne $release.frontend_build)) {
+            throw 'Staging archive identity or path differs from the verified release.'
+        }
+        if ($Action -in @('ImportImage','InstallCredential') -and
+            ($ApprovedAction -cne $Action -or $ApprovedPlanSha256 -cne $hash)) {
+            throw 'The exact image import or credential action requires separate owner approval.'
+        }
+    }
     if ($Action -in @('Deploy','Rollback')) {
         if ($ApprovedAction -cne $Action -or $ApprovedPlanSha256 -cne $hash -or !$ReceiptDirectory) {
             throw 'The exact operation and plan require separate owner approval.'
@@ -183,26 +219,109 @@ if ($operation -ne 'Inspect') {
 $ssh = (Get-Command ssh -CommandType Application | Select-Object -First 1).Source
 $opts = @('-T','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ConnectTimeout=8',
           '-o','ServerAliveInterval=15','-o','ServerAliveCountMax=3','-o','ForwardAgent=no','-o','ClearAllForwardings=yes')
-$source = Get-Content -Raw -LiteralPath (Join-Path $root 'go-live.py')
-$source | & $ssh @opts $SshTarget "python3 -I - $operation $payload"
-if ($LASTEXITCODE -ne 0) { throw 'Ubuntu operation stopped. Keep evidence privately and follow the approved recovery decision.' }
+function New-CredentialRemoteCommand([string] $Script64, [string] $Verb, [string] $Payload, [string] $PlanHash) {
+    # OpenSSH joins remote arguments into a shell command. Keep quoting in one literal,
+    # and put only base64/alphanumeric nonsecret values in its argument positions.
+    $stub = 'import base64,sys;exec(compile(base64.b64decode(sys.argv[1]),"owner-credential","exec"))'
+    "sudo -n python3 -I -c '$stub' $Script64 $Verb $Payload $PlanHash"
+}
 
-if ($Action -in @('Deploy','Verify','Rollback')) {
+function Invoke-CredentialOperation([string] $Verb, [SecureString] $Secret) {
+    $scriptBytes = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'owner-credential.py'))
+    $line = New-CredentialRemoteCommand ([Convert]::ToBase64String($scriptBytes)) $Verb $payload $hash
+    $settings = [Diagnostics.ProcessStartInfo]::new($ssh)
+    $settings.UseShellExecute = $false
+    $settings.RedirectStandardInput = $true
+    $settings.StandardInputEncoding = [Text.UTF8Encoding]::new($false)
+    $settings.RedirectStandardOutput = $true
+    $settings.RedirectStandardError = $true
+    foreach ($value in ($opts + @($SshTarget, $line))) { $settings.ArgumentList.Add($value) }
+    $process = [Diagnostics.Process]::Start($settings)
+    $stdout = $process.StandardOutput.ReadToEndAsync()
+    $stderr = $process.StandardError.ReadToEndAsync()
+    try {
+        if ($Secret) {
+            if ($Secret.Length -lt 1 -or $Secret.Length -gt 4096) { throw 'Invalid protected credential length.' }
+            $clear = [byte[]]::new($Secret.Length)
+            $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Secret)
+            try {
+                for ($index = 0; $index -lt $clear.Length; $index++) {
+                    $code = [Runtime.InteropServices.Marshal]::ReadInt16($ptr, 2 * $index)
+                    if ($code -lt 33 -or $code -gt 126) { throw 'Use the original printable ASCII credential.' }
+                    $clear[$index] = [byte]$code
+                }
+                $process.StandardInput.BaseStream.Write($clear, 0, $clear.Length)
+            } finally {
+                [Array]::Clear($clear)
+                [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)
+            }
+        }
+        $process.StandardInput.Close()
+        if (!$process.WaitForExit(30000)) { throw 'SSH credential operation did not complete.' }
+        $answer = $stdout.GetAwaiter().GetResult().Trim()
+        [void]$stderr.GetAwaiter().GetResult()
+        if ($process.ExitCode -ne 0 -or $answer -cnotmatch '^(ready|missing|pending|incomplete)$') {
+            throw 'SSH credential operation stopped. Check the approved protected path, host key and sudo access.'
+        }
+        return $answer
+    } finally {
+        if (!$process.HasExited) { $process.Kill($true) }
+        $process.Dispose()
+    }
+}
+
+if ($Action -in @('CredentialStatus','InstallCredential')) {
+    $state = Invoke-CredentialOperation 'status'
+    if ($Action -eq 'InstallCredential' -and $state -cne 'ready') {
+        $secret = if ($state -ne 'pending') { Read-Host 'OpenAI project credential' -AsSecureString }
+        try { $state = Invoke-CredentialOperation 'create' $secret } finally { if ($secret) { $secret.Dispose() } }
+    }
+    Write-Host "Protected provider credential status $state"
+    exit 0
+}
+
+function Invoke-OwnerOperation([string] $Verb) {
+    $operator = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'owner-operator.py')))
+    $prefix = "import base64, sys, types`nimported = types.ModuleType('owner_operator')`nsys.modules[imported.__name__] = imported`nexec(compile(base64.b64decode('$operator'), 'owner-operator', 'exec'), imported.__dict__)`n"
+    $source = $prefix + (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'go-live.py'))
+    $program = if ($site.direct) { 'sudo -n python3' } else { 'python3' }
+    $source | & $ssh @opts $SshTarget "$program -I - $Verb $payload"
+    if ($LASTEXITCODE -ne 0) { throw 'Ubuntu operation stopped. Inspect the sanitized phase and retry only the same approved plan.' }
+}
+
+function Test-PrivateHealth([bool] $Prior) {
     $curl = (Get-Command curl.exe -CommandType Application | Select-Object -First 1).Source
-    $health = & $curl -q --noproxy '*' -fsS --max-time 15 "$origin/api/desktop/health"
+    $health = & $curl -q --noproxy '*' -fsS --max-time 15 "$origin/api/desktop/health" 2>$null
     if ($LASTEXITCODE -ne 0) { throw 'Private HTTPS check failed.' }
-    $health = $health | ConvertFrom-Json
-    $commit = if ($Action -eq 'Rollback') { $site.rollback_expected_commit } else { $release.commit }
-    $build = if ($Action -eq 'Rollback') { $site.rollback_expected_build } else { $release.frontend_build }
-    if ($health.ok -ne $true -or $health.database -cne 'reachable' -or
+    try { $health = $health | ConvertFrom-Json } catch { throw 'Private HTTPS health returned invalid JSON.' }
+    $commit = if ($Prior) { $site.rollback_expected_commit } else { $release.commit }
+    $build = if ($Prior) { $site.rollback_expected_build } else { $release.frontend_build }
+    if ($health.ok -isnot [bool] -or !$health.ok -or $health.database -cne 'reachable' -or
         $health.deployment_source_commit -cne $commit -or $health.frontend_build_id -cne $build) {
         throw 'Private route returned an unexpected image, frontend or database state.'
     }
-    if ($Action -ne 'Rollback') {
-        $account = & $curl -q --noproxy '*' -fsS --max-time 15 "$origin/api/account/me"
-        if ($LASTEXITCODE -ne 0 -or ($account | ConvertFrom-Json).authenticated -ne $true) { throw 'Tailnet owner session was not confirmed.' }
-        $denied = & $curl -q --noproxy '*' -sS -o NUL -w '%{http_code}' --max-time 15 "$origin/api/admin/users"
+    if (!$Prior -or $site.direct) {
+        $account = & $curl -q --noproxy '*' -fsS --max-time 15 "$origin/api/account/me" 2>$null
+        if ($LASTEXITCODE -ne 0) { throw 'Tailnet owner session was not confirmed.' }
+        try { $account = $account | ConvertFrom-Json } catch { throw 'Private owner check returned invalid JSON.' }
+        if ($account.authenticated -isnot [bool] -or !$account.authenticated) { throw 'Tailnet owner session was not confirmed.' }
+        $denied = & $curl -q --noproxy '*' -sS -o NUL -w '%{http_code}' --max-time 15 "$origin/api/admin/users" 2>$null
         if ($LASTEXITCODE -ne 0 -or $denied -ne '401') { throw 'Protected route did not deny the unelevated client.' }
     }
     Write-Host 'Private release identity and health passed. Record actual device and administrator acceptance separately.'
 }
+
+function Invoke-PrivateHealthGate {
+    try {
+        Test-PrivateHealth ($Action -eq 'Rollback')
+    } catch {
+        if ($Action -ne 'Deploy' -or !$site.direct) { throw }
+        Write-Host 'Candidate HTTPS verification failed. Restoring the retained direct container.'
+        Invoke-OwnerOperation 'RollbackFailed'
+        Test-PrivateHealth $true
+        throw 'Candidate HTTPS verification failed. Previous direct container and private HTTPS verified.'
+    }
+}
+
+Invoke-OwnerOperation $operation
+if ($Action -in @('Deploy','Verify','Rollback')) { Invoke-PrivateHealthGate }

@@ -2,7 +2,7 @@ name: IAGT private-owner HTTPS and PostgreSQL 18
 
 on:
   pull_request:
-    branches: [codex/iagt-local-deploy-prep, codex/iagt-continuous-delivery-integration-01, codex/iagt-owner-translation-execution]
+    branches: [codex/iagt-local-deploy-prep, codex/iagt-continuous-delivery-integration-01, codex/iagt-owner-translation-execution, codex/iagt-verified-release-artifact]
     paths: ['IAmGodTranslator_Render_Deploy/**', 'GodTranslator_Desktop_Companion/**', 'ops/iagt-local-deploy/**', '.github/workflows/iagt-private-owner.yml']
 
 permissions:
@@ -56,13 +56,13 @@ jobs:
         run: python IAmGodTranslator_Render_Deploy/tools/qa_owner_translation_execution.py
 
   website-gates:
-    if: github.base_ref == 'codex/iagt-owner-translation-execution'
+    if: github.base_ref == 'codex/iagt-owner-translation-execution' || github.base_ref == 'codex/iagt-verified-release-artifact'
     uses: ./.github/workflows/a2-release-gates.yml
     with:
       review_sha: ${{ github.event.pull_request.head.sha }}
 
   desktop-gates:
-    if: github.base_ref == 'codex/iagt-owner-translation-execution'
+    if: github.base_ref == 'codex/iagt-owner-translation-execution' || github.base_ref == 'codex/iagt-verified-release-artifact'
     uses: ./.github/workflows/iagt-desktop-delivery.yml
     with:
       review_sha: ${{ github.event.pull_request.head.sha }}
@@ -94,3 +94,41 @@ jobs:
           path: ${{ runner.temp }}/iagt-private-owner
           retention-days: 7
           if-no-files-found: error
+
+  operator-reliability:
+    if: github.base_ref == 'codex/iagt-verified-release-artifact'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        store: [classic, containerd]
+    env:
+      REVIEW_SHA: ${{ github.event.pull_request.head.sha }}
+      STORE: ${{ matrix.store }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Select the image store on this disposable runner
+        run: |
+          test "$(git rev-parse HEAD)" = "$REVIEW_SHA"
+          git rev-parse HEAD 'HEAD^{tree}'
+          sudo STORE="$STORE" python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          path = Path("/etc/docker/daemon.json")
+          config = json.loads(path.read_text()) if path.exists() else {}
+          config.setdefault("features", {})["containerd-snapshotter"] = os.environ["STORE"] == "containerd"
+          path.write_text(json.dumps(config))
+          PY
+          sudo systemctl restart docker
+          docker info --format '{{json .DriverStatus}}' | jq -e --arg store "$STORE" '
+            (any(.[]?; .[0] == "driver-type" and .[1] == "io.containerd.snapshotter.v1"))
+            == ($store == "containerd")'
+      - name: Exercise archive admission, direct container preservation and rollback controls
+        run: |
+          python3 ops/iagt-local-deploy/tests/check_operator_reliability.py
+          python3 ops/iagt-local-deploy/tests/check_operator_reliability.py --docker
+          sudo python3 ops/iagt-local-deploy/tests/check_operator_reliability.py --credential-root
