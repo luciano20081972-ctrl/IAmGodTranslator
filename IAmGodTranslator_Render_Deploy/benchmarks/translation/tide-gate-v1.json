@@ -1,0 +1,366 @@
+{
+  "schema_version": 1,
+  "id": "iagt-tide-gate-zh-en-v1",
+  "provenance": "Original synthetic Chinese passages with English editorial reference renderings written for this benchmark. The story and characters are fictional. No external text or model output is included.",
+  "source_language": "zh",
+  "target_language": "en",
+  "glossary": [
+    {
+      "source": "安宁",
+      "english": "An Ning",
+      "known_variants": [
+        "Anning",
+        "Ning An"
+      ]
+    },
+    {
+      "source": "林朔",
+      "english": "Lin Shuo",
+      "known_variants": [
+        "Lin Suo",
+        "Shuo Lin"
+      ]
+    },
+    {
+      "source": "吕队长",
+      "english": "Captain Lü",
+      "known_variants": [
+        "Captain Lu",
+        "Commander Lü"
+      ]
+    },
+    {
+      "source": "铜符",
+      "english": "Bronze Tally",
+      "known_variants": [
+        "Copper Seal",
+        "Bronze Token"
+      ]
+    },
+    {
+      "source": "北闸",
+      "english": "North Sluice",
+      "known_variants": [
+        "North Gate",
+        "Northern Lock"
+      ]
+    },
+    {
+      "source": "灯楼",
+      "english": "Signal Tower",
+      "known_variants": [
+        "Lamp Tower",
+        "Lighthouse"
+      ]
+    }
+  ],
+  "passages": [
+    {
+      "id": "gate-01",
+      "title": "A seal before dawn",
+      "series": "tide-gate",
+      "chapter": 1,
+      "source": [
+        "雨快停了。安宁走到北闸，把铜符放在灯下。她的右手一直缩在袖里。",
+        "林朔问：‘吕队长准你开闸了？’安宁摇头。‘他没准我开闸。他只叫我把这个送来。’",
+        "屋顶还在滴水。林朔把铜符翻过来，看清背面的缺口，便用一只空茶碗把它扣住了。",
+        "外头没人催。安宁等到茶碗里的那一点热气散尽，才把右手从袖里抽出来。"
+      ],
+      "reference": [
+        "The rain was nearly over. An Ning went to the North Sluice and set the Bronze Tally under the lamp. She kept her right hand tucked in her sleeve.",
+        "Lin Shuo asked, “Did Captain Lü give you leave to open the gate?” An Ning shook her head. “He did not give me leave to open it. He only told me to bring this.”",
+        "Water still dripped from the roof. Lin Shuo turned over the Bronze Tally. Once she had seen the notch on its back, she covered it with an empty teacup.",
+        "No one outside pressed her. An Ning waited for the last warmth to leave the teacup before drawing her right hand out of her sleeve."
+      ],
+      "checks": [
+        {
+          "id": "deny-order",
+          "kind": "negation",
+          "source_note": "Chapter 1 paragraph 2 has a question followed by an explicit denial. Lü authorized delivery only.",
+          "expected": [
+            "did not give me leave to open it",
+            "did not authorize me to open it",
+            "didn't say i could open it"
+          ],
+          "forbidden": [
+            "he gave me leave to open it",
+            "he authorized me to open it",
+            "he told me to open the gate"
+          ]
+        },
+        {
+          "id": "notch",
+          "kind": "anchor",
+          "source_note": "Chapter 1 paragraph 3 locates the notch on the back of the tally.",
+          "expected": [
+            "notch on its back",
+            "notch on the back"
+          ],
+          "forbidden": []
+        },
+        {
+          "id": "teacup",
+          "kind": "anchor",
+          "source_note": "Chapter 1 paragraph 3 covers the tally with an empty teacup.",
+          "expected": [
+            "empty teacup",
+            "empty tea cup"
+          ],
+          "forbidden": []
+        },
+        {
+          "id": "sword",
+          "kind": "invention",
+          "source_note": "There is no weapon or attack in chapter 1.",
+          "expected": [],
+          "forbidden": [
+            "an ning drew her sword",
+            "lin shuo raised her sword"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "gate-02",
+      "title": "Light at the window",
+      "series": "tide-gate",
+      "chapter": 2,
+      "source": [
+        "天还没亮，林朔就带着铜符上了灯楼。她把茶碗留在北闸，碗底压着一张写了时辰的纸。",
+        "安宁跟到门外，却没有进屋。林朔从窗里问：‘手还疼吗？’‘能提灯。’安宁说。她没有回答那个问题。",
+        "灯芯扭成了一个小钩。吕队长看了一眼，说：‘别剪。等风过去。’于是三个人都听着风，谁也没动。",
+        "风声一轻，窗下便听得见水拍墙了。安宁这才明白，方才的沉默不是在等她开口。"
+      ],
+      "reference": [
+        "Before dawn, Lin Shuo carried the Bronze Tally up the Signal Tower. She left the teacup at the North Sluice, weighing down a slip of paper on which she had written the time.",
+        "An Ning followed as far as the door but did not go inside. From the window, Lin Shuo asked, “Does your hand still hurt?” “I can carry the lantern,” An Ning said. She had not answered the question.",
+        "The wick had twisted into a little hook. Captain Lü glanced at it. “Leave it. Wait for the wind to pass.” All three listened to the wind. Nobody moved.",
+        "When the wind eased, they could hear water lapping against the wall below the window. Only then did An Ning understand that the silence had not been for her to break."
+      ],
+      "checks": [
+        {
+          "id": "stays-out",
+          "kind": "negation",
+          "source_note": "Chapter 2 paragraph 2 keeps An Ning outside the room.",
+          "expected": [
+            "did not go inside",
+            "did not enter the room",
+            "stayed outside"
+          ],
+          "forbidden": [
+            "an ning went into the room",
+            "an ning entered the room",
+            "an ning stepped inside"
+          ]
+        },
+        {
+          "id": "time-slip",
+          "kind": "anchor",
+          "source_note": "The paper left under the cup records the time.",
+          "expected": [
+            "written the time",
+            "noted the time",
+            "with the time written on it"
+          ],
+          "forbidden": []
+        },
+        {
+          "id": "indirect-answer",
+          "kind": "anchor",
+          "source_note": "Her answer is about carrying a lantern. Do not turn it into evidence that pain ceased.",
+          "expected": [
+            "i can carry the lantern",
+            "i can hold the lantern",
+            "i can still carry the lantern"
+          ],
+          "forbidden": []
+        },
+        {
+          "id": "fire",
+          "kind": "invention",
+          "source_note": "The wick twists but no fire spreads.",
+          "expected": [],
+          "forbidden": [
+            "the signal tower caught fire",
+            "flames engulfed the tower"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "gate-03",
+      "title": "The water ledger",
+      "series": "tide-gate",
+      "chapter": 3,
+      "long_chapter": true,
+      "source": [
+        "午前，灯楼的台阶干了一半。安宁数到第七级，便听见楼梯底下有人拖凳子的声音。她停了一停，让那声音先过去。",
+        "窗边没有点灯。林朔把一本薄册摊在窗台上，纸角被风吹起时，就拿铜符压住。昨夜压纸的是茶碗，这回她没提那只碗。",
+        "‘先看左边。’林朔说。安宁顺着她的指尖看去。左页记水位，右页记人名，中缝里夹着一根用旧了的蓝线。",
+        "北闸外只剩一条窄船，船尾拴着块没有字的木牌。船家把桨横在膝上，既没往岸上看，也没催人下去。",
+        "安宁找到自己的名字，后边却没有时辰。她伸手去指，痛得把手收了回来。风又翻了一页，把她的名字盖住。",
+        "吕队长从楼梯口上来，手里拿着一圈麻绳。绳没有断，只是昨夜沾了水。放到地上时，它慢慢洇出一圈深色。",
+        "‘能用吗？’安宁问。吕队长说：‘能。得有人扶着木板。’他说的是船边那块薄板，不是通往北闸的长桥。",
+        "林朔没有记下这句话。她从中缝抽出蓝线，量了量两行字之间的距离，然后把线交给安宁。",
+        "安宁把蓝线缠在左手食指上。风势没变，纸页却不翻了。她低头才看见，铜符早已移到了纸的正中。",
+        "楼下的船家终于抬头。‘等钟响？’他问。林朔探出半张脸。‘不用等钟。等我把纸送下去。’",
+        "船家把手放回桨上，却没有动桨。他朝北闸的方向望了一会儿，像在等那条空桥上有什么人出现。桥的另一头只有一把倒过来的竹椅。",
+        "安宁以前见过那把椅子。晴天时有人坐在上面卖梨，把坏的切开给孩子吃。今天椅脚都朝天，椅面上积了雨水。",
+        "她想叫船家再等一等。话到了嘴边，她抬头看见林朔仍扶着窗框，便把那句话咽了回去。说出来也只是叫他多等一遍。",
+        "吕队长把窗钩拨向墙的一边。窗不再来回撞，屋里反倒显得更空了。他问：‘纸湿了吗？’",
+        "‘边上湿了。’林朔用指甲碰了碰纸角，没有把它揭起来。纸面上的墨早已干透，边沿靠近窗的地方却软得像布。",
+        "安宁把袖口卷到手腕上。昨夜的伤口没有重新裂开，只是在她屈手时隐隐发热。她把小臂搁在窗台边，让凉木头贴着皮肤。",
+        "林朔把册子往旁边挪了半寸。下面有一粒圆圆的沙，压了一夜也没碎。安宁用手背推它，沙粒滚了一小段，停在铜符旁边。",
+        "楼梯下又传来拖凳子的声音。吕队长朝门口看了一眼，没人上来。安宁这才分清，先前响的是楼下，这次响的是隔壁。",
+        "灯楼的影子越过窗下的水，慢慢碰到船头。船家把毡帽往后推了推，露出两道晒得深浅不一的印子。他还是没开口。",
+        "‘你来揭。’林朔把压纸的铜符挪开，指着纸的干处。‘从这儿起，不要拉湿的那一角。’她的声音压得很低，窗外的人听不见。",
+        "一滴水沿着窗框爬下来，在木头的裂缝里没了。吕队长站着没动，麻绳还在他的靴尖旁边。",
+        "安宁用左手把那张没有时辰的纸揭下来。纸比她想的厚，里面还有一张，是昨夜茶碗底下那一张。",
+        "两张纸并在一起，字便对上了。缺掉的不是时辰，是一个人名。安宁把自己的手掌贴在窗台上，不再去问那是谁。",
+        "林朔把铜符收回袖里，把两张纸对折，只用蓝线系住。她没有盖印，也没有把纸塞进册子。",
+        "吕队长拎着麻绳下楼，安宁跟在后面，用左手扶住门框。到最后一级时，她听见木牌轻轻碰了一下船尾。",
+        "船家接过纸，没有拆开。他把桨换到右舷，顺着还没涨满的水划了出去。钟在他离岸以后才响。",
+        "回到灯楼时，安宁把湿麻绳挂到没有日头的那面墙上。那圈水印还在地板上，这一次她看着它一点点变淡。",
+        "林朔从窗台上合起薄册。最后一页没有写字，只有一道蓝线留下的压痕。她没把那一页撕掉。"
+      ],
+      "reference": [
+        "Before noon, half the steps of the Signal Tower had dried. An Ning counted to the seventh and heard someone dragging a stool below the stairs. She paused and let the sound pass.",
+        "There was no lamp lit by the window. Lin Shuo opened a thin ledger on the sill. When the wind lifted a corner, she weighed it down with the Bronze Tally. It had been a teacup the night before. This time she did not mention the cup.",
+        "“Look on the left first,” Lin Shuo said. An Ning followed her finger. The left page recorded water levels, the right page names. A worn blue thread lay in the gutter.",
+        "Only one narrow boat remained outside the North Sluice, a blank wooden tag tied to its stern. The boatman laid the oar across his knees. He neither looked ashore nor called for anyone to come down.",
+        "An Ning found her name with no time written after it. She reached to point, then drew her aching hand back. The wind turned another page and hid her name.",
+        "Captain Lü came up the stairs with a coil of hemp rope. It had not snapped. It had only got wet the night before. It left a dark ring that spread slowly on the floor.",
+        "“Can we use it?” An Ning asked. “Yes,” Captain Lü said. “Someone needs to steady the plank.” He meant the thin board by the boat, not the long bridge to the North Sluice.",
+        "Lin Shuo did not write the remark down. She pulled the blue thread from the gutter, measured the space between two lines, and handed it to An Ning.",
+        "An Ning wound the blue thread around her left index finger. The wind had not changed, but the pages no longer turned. When she looked down, she saw that the Bronze Tally had been moved to the middle of the page.",
+        "At last the boatman looked up. “Wait for the bell?” he asked. Lin Shuo leaned halfway out. “No need to wait for the bell. Wait for me to send the paper down.”",
+        "The boatman put his hand back on the oar but did not move it. He looked toward the North Sluice for a while, as though expecting someone on the empty bridge. There was only an overturned bamboo chair at the far end.",
+        "An Ning had seen that chair before. On clear days someone sat there selling pears and cut up the bruised ones for children. Today its legs stuck up in the air and rain had pooled on the seat.",
+        "She almost called down to ask the boatman to wait a little longer. The words reached her lips, but then she looked up and saw Lin Shuo still holding the window frame. She swallowed them. Saying it would only have asked him to wait twice.",
+        "Captain Lü slipped the window catch over to the wall side. The window stopped knocking back and forth, and the room seemed emptier for it. “Did the paper get wet?” he asked.",
+        "“At the edges.” Lin Shuo touched a corner with her fingernail without lifting it. The ink on the paper had long since dried, but the edge nearest the window was as soft as cloth.",
+        "An Ning rolled her sleeve back to her wrist. Last night’s cut had not reopened. It only grew faintly hot when she bent her hand. She rested her forearm on the sill and let the cool wood touch her skin.",
+        "Lin Shuo shifted the ledger half an inch. Beneath it was a round grain of sand that had spent the night under the book without breaking. An Ning nudged it with the back of her hand. It rolled a little way and stopped beside the Bronze Tally.",
+        "There was another sound of a stool dragging below the stairs. Captain Lü glanced toward the door. No one came up. Only then did An Ning place the two sounds. The first had come from downstairs. This one came from next door.",
+        "The shadow of the Signal Tower moved across the water below the window and slowly reached the bow. The boatman pushed back his felt hat, revealing two bands of uneven tan. He still said nothing.",
+        "“You lift it.” Lin Shuo moved the Bronze Tally aside and pointed to a dry place on the paper. “Start here. Don’t pull at the wet corner.” Her voice was so low that the man outside the window could not hear.",
+        "A drop of water crept down the window frame and vanished into a crack in the wood. Captain Lü stayed where he was. The hemp rope still lay beside the toe of his boot.",
+        "With her left hand, An Ning peeled away the sheet without a time on it. It was thicker than she had expected. Inside it was another sheet, the one that had been under the teacup the night before.",
+        "Put side by side, the writing on the two sheets lined up. What was missing was not the time. It was a name. An Ning pressed her palm flat on the sill and did not ask whose it was.",
+        "Lin Shuo put the Bronze Tally back in her sleeve, folded the two sheets together, and tied them with the blue thread alone. She did not stamp them or tuck them into the ledger.",
+        "Captain Lü took the rope down the stairs. An Ning followed, steadying herself on the doorframe with her left hand. At the bottom step she heard the wooden tag tap the stern once.",
+        "The boatman took the papers without untying them. He shifted the oar to starboard and rowed out on the still-rising water. The bell rang only after he had left the bank.",
+        "Back at the Signal Tower, An Ning hung the wet hemp rope against the wall that got no sun. The ring of water was still on the floor. This time she watched it fade a little at a time.",
+        "Lin Shuo closed the ledger on the sill. The last page bore no writing, only the indentation left by the blue thread. She did not tear that page out."
+      ],
+      "checks": [
+        {
+          "id": "ledger-columns",
+          "kind": "anchor",
+          "source_note": "Chapter 3 paragraph 3 records water levels on the left and names on the right.",
+          "expected": [
+            "left page recorded water levels",
+            "water levels on the left"
+          ],
+          "forbidden": []
+        },
+        {
+          "id": "rope-intact",
+          "kind": "negation",
+          "source_note": "Paragraph 6 says the rope is wet, not broken.",
+          "expected": [
+            "had not snapped",
+            "was not broken",
+            "had not broken",
+            "hadn't snapped"
+          ],
+          "forbidden": [
+            "the rope had snapped",
+            "the rope was broken"
+          ]
+        },
+        {
+          "id": "hand",
+          "kind": "anchor",
+          "source_note": "Paragraph 9 specifies her left index finger.",
+          "expected": [
+            "left index finger",
+            "index finger of her left hand"
+          ],
+          "forbidden": []
+        },
+        {
+          "id": "cut-closed",
+          "kind": "negation",
+          "source_note": "Paragraph 16 says the wound had not reopened.",
+          "expected": [
+            "had not reopened",
+            "hadn't reopened",
+            "did not reopen"
+          ],
+          "forbidden": [
+            "the wound reopened",
+            "the cut had reopened"
+          ]
+        },
+        {
+          "id": "name-reveal",
+          "kind": "anchor",
+          "source_note": "Paragraph 23 reveals the missing field was a name.",
+          "expected": [
+            "it was a name",
+            "what was missing was a name",
+            "missing item was a name"
+          ],
+          "forbidden": []
+        },
+        {
+          "id": "no-stamp",
+          "kind": "negation",
+          "source_note": "Paragraph 24 says Lin Shuo did not stamp the papers.",
+          "expected": [
+            "did not stamp them",
+            "did not seal them with a stamp",
+            "didn't stamp them"
+          ],
+          "forbidden": [
+            "lin shuo stamped the papers",
+            "she stamped them with the bronze tally"
+          ]
+        },
+        {
+          "id": "bell-after",
+          "kind": "anchor",
+          "source_note": "Paragraph 26 says the bell rings after the boat leaves.",
+          "expected": [
+            "bell rang only after he had left",
+            "bell did not ring until he had left",
+            "bell rang only after the boat left"
+          ],
+          "forbidden": []
+        },
+        {
+          "id": "final-page",
+          "kind": "anchor",
+          "source_note": "Paragraph 28 ends on an indentation from the thread, with the page retained.",
+          "expected": [
+            "indentation left by the blue thread",
+            "impression left by the blue thread",
+            "mark left by the blue thread"
+          ],
+          "forbidden": []
+        },
+        {
+          "id": "rescuer",
+          "kind": "invention",
+          "source_note": "No rescue or new passenger occurs.",
+          "expected": [],
+          "forbidden": [
+            "rescued a drowning child",
+            "took a soldier aboard"
+          ]
+        }
+      ]
+    }
+  ]
+}
