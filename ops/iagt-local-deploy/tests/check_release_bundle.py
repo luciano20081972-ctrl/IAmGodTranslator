@@ -88,6 +88,19 @@ def main():
         assert result["deploy"]["config_sha256"] == "REVIEW_REQUIRED"
         check(*prepare, error=destination.name)
         assert json.loads(destination.read_text(encoding="utf-8")) == result
+
+        for field in ("services", "deploy", "rollback", "project"):
+            site.pop(field)
+        site["direct"] = {"incumbent": "a" * 64, "incumbent_image": "sha256:" + "f" * 64,
+                          "candidate": "iagt-reliability-fixture", "configuration_sha256": "REVIEW_REQUIRED"}
+        plan.write_text(json.dumps(site), encoding="ascii")
+        direct = parent / "direct.json"
+        check("-Action", "PrepareStaging", "-Plan", str(plan), "-OutputPlan", str(direct),
+              "-RemoteArchive", "/synthetic/private/archive.tar.gz")
+        draft = json.loads(direct.read_text(encoding="utf-8"))
+        assert draft["direct"] == site["direct"] and draft["postgres"] == site["postgres"]
+        assert draft["archive_path"] == "/synthetic/private/archive.tar.gz"
+        assert draft["archive_sha256"] == release["image_archive_sha256"] and draft["image_id"] == IMAGE
     print("PASS PowerShell bundle integrity, wrong commit, replaced manifest, local-only staging and plan preservation")
 
 

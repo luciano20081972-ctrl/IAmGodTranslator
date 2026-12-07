@@ -99,7 +99,8 @@ if ($Action -eq 'PrepareStaging') {
     $bytes = [Text.Encoding]::UTF8.GetBytes(($site | ConvertTo-Json -Depth 15) + "`n")
     $stream = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
     try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
-    Write-Host 'Local staging draft prepared. Recheck the resolved Compose identity and receipts before approval.'
+    $identity = if ($site.direct) { 'retained container configuration' } else { 'resolved Compose identity' }
+    Write-Host "Local staging draft prepared. Recheck the $identity and receipts before approval."
     Write-Host "Draft plan SHA-256 $(Hash-File $path)"
     exit 0
 }
@@ -150,6 +151,7 @@ if ($SshTarget -cnotmatch '^[A-Za-z0-9][A-Za-z0-9_.-]*(?:@[A-Za-z0-9][A-Za-z0-9_
 $operation = if ($Action -eq 'Preflight') { if ($Plan) { 'Check' } else { 'Inspect' } } else { $Action }
 $payload = 'owner'
 $origin = $null
+$site = $null
 
 function Read-Receipt([string] $Name) {
     $path = Join-Path $ReceiptDirectory "$Name.txt"
