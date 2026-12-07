@@ -448,8 +448,20 @@ def change_direct(core, plan, action, store_id):
 
 if __name__ == "__main__":
     try:
-        spec = json.loads(sys.argv[1])
-        print(json.dumps(image_metadata(spec, ["docker", "--context", "desktop-linux"], load=True)))
+        if sys.argv[1] == "--build-proof":
+            _, _, archive, tag, source, tree, build = sys.argv
+            with Path(archive).open("rb") as stream:
+                archive_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+                stream.seek(0)
+                blobs, metadata = archive_parts(stream)
+            entry, = metadata["manifest.json"]
+            print(json.dumps(image_metadata({
+                "archive_path": archive, "archive_sha256": archive_sha256, "image_tag": tag,
+                "image_id": blobs[entry["Config"]][0], "release": source, "tree": tree, "frontend_build": build,
+            }, ["docker"])))
+        else:
+            spec = json.loads(sys.argv[1])
+            print(json.dumps(image_metadata(spec, ["docker", "--context", "desktop-linux"], load=True)))
     except (Refused, OSError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.TimeoutExpired) as error:
         print(str(error) if isinstance(error, Refused) else f"Image verification stopped ({type(error).__name__}).",
               file=sys.stderr)

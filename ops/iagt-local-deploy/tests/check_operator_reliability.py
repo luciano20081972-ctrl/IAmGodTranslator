@@ -50,9 +50,9 @@ def fixture():
                                        "digest": op.sha(layer_data), "size": len(layer_data)}]}).encode()
     members = {
         "oci-layout": b'{"imageLayoutVersion":"1.0.0"}',
-        "index.json": json.dumps({"schemaVersion": 2, "manifests": [{
+        "index.json": json.dumps({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": [{
             "mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": op.sha(manifest),
-            "size": len(manifest), "annotations": {"io.containerd.image.name": TAG,
+            "size": len(manifest), "annotations": {"io.containerd.image.name": "docker.io/library/" + TAG,
                                                    "org.opencontainers.image.ref.name": COMMIT}}]}).encode(),
         "manifest.json": json.dumps([{"Config": blob(config), "Layers": [blob(layer_data)], "RepoTags": [TAG]}]).encode(),
         blob(config): config, blob(layer_data): layer_data, blob(manifest): manifest,
