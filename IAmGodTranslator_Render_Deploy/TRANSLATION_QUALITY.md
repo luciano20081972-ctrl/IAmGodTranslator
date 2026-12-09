@@ -26,6 +26,8 @@ The estimate reports approximate expected tokens and a separate conservative res
 
 ## Offline quality exercise
 
+To compare saved outputs across models, use the [offline benchmark and human review rubric](benchmarks/translation/README.md). The exercise below qualifies prompt construction, cost calculation and edition behavior with synthetic controls.
+
 Two hand-written synthetic passages share a character, a royal house and an artifact.
 
 > 黎月说：‘白鹿王室没有下令。’ 夜纹印在她的手中冷了下来。
