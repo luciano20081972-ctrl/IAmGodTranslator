@@ -1,13 +1,13 @@
 // Generated shell inventory.
-const GT_CACHE_VERSION = "iagt-app-shell-11.6.2-88cdbf49b8d3a7e6248a4841dd92289d35b8d085e6ad841747667eeac804504a";
+const GT_CACHE_VERSION = "iagt-app-shell-11.6.2-c51010a73cc6a6657ea9688d42d9ad3d452fed94a565aa04c84d57d5f63ba443";
 const APP_SHELL = new Map([
-  ["/static/styles.css?v=11.6.2-bfeaa7c2a8dfa7a0ccf33eb4139855c7fc823e2b2635bf08801fde3dbcaa583e", [["text/css"], "sha256-v+qnwqjfp6DM8z60E5hVx/yCPismNb8IgB/ePbyqWD4="]],
+  ["/static/styles.css?v=11.6.2-3a87791825c2ed243e79f25458b9460bd9e5c1b56407f9d0d152cf2e3eb25214", [["text/css"], "sha256-Ood5GCXC7SQ+efJUWLlGC9nlwbVkB/nQ0VLPLj6yUhQ="]],
   ["/static/vendor/supabase/supabase-2.119.2.js", [["text/javascript", "application/javascript"], "sha256-iBavBNmRXbuhiC1vhPC0AtxAJoBjpj2cZtJPUvNxwmM="]],
   ["/static/vendor/minisearch/minisearch-7.2.0.min.js?v=7.2.0", [["text/javascript", "application/javascript"], "sha256-igW0J4XbRI8sGeJKaiEHIEyCVWX+T5WqabeWUrryboI="]],
-  ["/static/app.js?v=11.6.2-5b716ff2b1842647fda7a283c78a45c67371774c11562d95524cbfa716b16053", [["text/javascript", "application/javascript"], "sha256-W3Fv8rGEJkf9p6KDx4pFxnNxd0wRVi2VUky/pxaxYFM="]],
+  ["/static/app.js?v=11.6.2-ada6c86c27a54e6a4ebf19f472006a2b5f4a159b709c1c2237db21056a908769", [["text/javascript", "application/javascript"], "sha256-rabIbCelTmpOvxn0cgBqK19KFZtwnBwiN9shBWqQh2k="]],
   ["/manifest.webmanifest", [["application/json", "application/manifest+json"], "sha256-TZTBJSvvTWmYQCClMIeQF3kx1KVNI5/czNYZ+JHENqE="]],
   ["/static/icons/dark-hour-icon.svg", [["image/svg+xml"], "sha256-pNZ4F3BV9xDrmvU+LLspwzyK/gQ3dtQdic+qLWUZeHE="]],
-  ["/", [["text/html"], "sha256-ifQXD1YxXJVwoVF8XZTLisnJvqT24Lw3uHx/sn85gUU="]]
+  ["/", [["text/html"], "sha256-m/lPSTinwtIARjA2+T/Mi2cIWwX6syNhfNIH9LS4EPo="]]
 ]);
 // End shell inventory.
 

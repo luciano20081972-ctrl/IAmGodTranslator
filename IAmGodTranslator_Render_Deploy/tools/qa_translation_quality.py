@@ -140,7 +140,20 @@ def check_provider_and_api(db: Database) -> dict:
             raise AssertionError("Request exceeded its chapter reservation")
         assert create.call_count == calls
 
+    prose = "Keep the divine titles consistent, even in dialogue."
+    guidance_text = f"{prose}\nRequired: Preserve the negation.\nGlobal: Never anglicize house names.\n{GLOSSARY}"
+    built = build_prompt_payload(SOURCE, None, {"glossary": guidance_text, "style_guide": STYLE})
+    assert built["guidance"]["mandatory"] == [prose, "Preserve the negation."]
+    assert built["guidance"]["global_terms"] == ["Never anglicize house names."]
+    assert "Red Bay" not in built["instructions"] and STYLE in built["instructions"]
+    legacy = build_prompt_payload(SOURCE, None, {"glossary": guidance_text, "prompt_policy": 1})
+    assert prose not in legacy["prompt"]
+    large = "\n".join(f"Required: Rule {i}." for i in range(100))
+    assert "Rule 99." in build_prompt_payload(SOURCE, None, {"glossary": large})["instructions"]
+
     api = TestClient(main.app)
+    preview_url = "/api/translation/novels/quality-fixture/guidance-preview/1"
+    assert api.post(preview_url).status_code == 401
     url = "/api/translation/novels/quality-fixture/guidance"
     assert api.get(url).status_code == 401
     assert api.put(url, json={"glossary": "invalid"}).status_code == 401
@@ -150,6 +163,12 @@ def check_provider_and_api(db: Database) -> dict:
             assert api.put(url, json={"glossary": GLOSSARY, "style_guide": STYLE}).status_code == 200
             assert api.get(url).json()["style_guide"] == STYLE
             assert api.put(url, json={"glossary": "x" * 32001}).status_code == 400
+            preview = api.post(preview_url, json={"glossary": guidance_text, "style_guide": STYLE,
+                                                  "use_reference": False})
+            assert preview.status_code == 200 and preview.headers["cache-control"] == "no-store"
+            assert preview.json()["instructions"] == built["instructions"]
+            assert not preview.json()["uses_reference"] and SOURCE not in preview.text
+            assert api.post(preview_url.replace("/1", "/2")).status_code == 404
             model = "gpt-6-luna"
             form = {"novel_id": "quality-fixture", "selection_mode": "entire-novel", "model": model}
             assert api.post("/api/translation/estimate", json=form).json()["eligible_count"] == 2
@@ -165,6 +184,53 @@ def check_provider_and_api(db: Database) -> dict:
     finally:
         main.app.dependency_overrides.pop(main.require_translator, None)
     return {"mocked_responses": "PASS", "authorized_job_review": "PASS", "unauthorized_activation": "PASS"}
+
+
+def check_submission_recovery(db: Database) -> dict:
+    from app import main
+
+    novel = "submission-fixture"
+    db.save_novel_metadata(novel, {"title": "Synthetic submission fixture"})
+    for chapter in (1, 2, 3):
+        db.upsert_chapter(novel, chapter, f"Chapter {chapter}", SOURCE, None, None, None)
+    settings = {"model": "gpt-4o-mini", "speed_preset": "custom", "concurrency": 1}
+    job_id = db.create_translation_job(novel, [1], settings, validate_launch=True)["id"]
+    runner = main.TranslationRunner(db)
+
+    async def ambiguous(**_):
+        job = db.translation_job(job_id)
+        assert job["activity"]["awaiting_provider"] == 1
+        assert job["items"][0]["provider_started_at"]
+        raise TimeoutError("mock timeout after submission")
+
+    with patch.object(main, "async_openai_client") as provider, patch.object(runner, "_open_circuit"):
+        call = provider.return_value.responses.create = AsyncMock(side_effect=ambiguous)
+        asyncio.run(runner._run_job(job_id, False))
+        assert call.call_count == 1
+    job = db.translation_job(job_id)
+    assert job["status"] == "failed"
+    assert job["health"]["state"] == "provider_outcome_unknown"
+    assert db.retry_failed_items(job_id, failed_only=True)["status"] == "failed"
+    assert db.translation_job(job_id)["items"][0]["attempts"] == 1
+
+    crashed_id = db.create_translation_job(novel, [2], settings, validate_launch=True)["id"]
+    claim = db.claim_translation_item(crashed_id, "crashed")
+    assert not db.mark_translation_provider_started(crashed_id, claim["item_id"], "wrong-worker")
+    assert db.mark_translation_provider_started(crashed_id, claim["item_id"], "crashed")
+    assert not db.mark_translation_provider_started(crashed_id, claim["item_id"], "crashed")
+    with db.connect() as conn:
+        conn.execute(f"UPDATE {db.table('translation_job_items')} SET lease_expires_at = ? WHERE id = ?",
+                     ("2000-01-01T00:00:00+00:00", claim["item_id"]))
+    assert db.claim_translation_item(crashed_id, "replacement")["status"] == "empty"
+    assert db.translation_job(crashed_id)["items"][0]["failure_category"] == "provider_outcome_unknown"
+    assert db.finish_translation_item(crashed_id, claim["item_id"], "crashed", result=NEW)["status"] == "stale_claim"
+
+    new_id = db.create_translation_job(novel, [3], settings, validate_launch=True)["id"]
+    db.run_next_translation_item(new_id, lambda *_: {"text": NEW})
+    assert not db.chapter_text(novel, 3, "english")["ok"]
+    assert db.translation_job_edition(new_id, 3)["text"] == NEW
+    return {"ambiguous_submit_no_retry": "PASS", "crash_recovery_no_duplicate": "PASS",
+            "first_translation_requires_review": "PASS"}
 
 
 def check_launch_recovery(db: Database) -> dict:
@@ -288,5 +354,5 @@ if __name__ == "__main__":
         store.initialize()
         launch_store = Database(f"sqlite:///{Path(root) / 'launch.sqlite3'}")
         launch_store.initialize()
-        print(json.dumps({**check_store(store), **check_provider_and_api(store),
+        print(json.dumps({**check_store(store), **check_provider_and_api(store), **check_submission_recovery(store),
                           "launch_recovery": check_launch_recovery(launch_store)}, indent=2))

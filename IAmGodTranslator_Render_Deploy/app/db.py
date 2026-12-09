@@ -1934,7 +1934,7 @@ class Database:
         settings = normalized_translation_settings(settings)
         profile = self.translation_guidance(novel_id)
         guidance = guidance_snapshot(settings.get("glossary", profile["glossary"]), settings.get("style_guide", profile["style_guide"]))
-        settings.update(guidance)
+        settings.update(guidance, prompt_policy=2)
         rows = self.translation_candidates(
             novel_id,
             chapters,
@@ -2056,6 +2056,8 @@ class Database:
         settings = normalized_translation_settings(settings)
         launch_id = settings.pop("launch_id", None)
         settings.pop("_launch_fingerprint", None)
+        settings.pop("prompt_policy", None)
+        settings.pop("review_required", None)
         job_id = str(uuid.uuid4())
         if validate_launch and launch_id is not None:
             try:
@@ -2073,7 +2075,8 @@ class Database:
         batch_size = int(settings.get("batch_size") or len(eligible) or 0)
         now = utc_now()
         model = estimate["model"]
-        settings.update(model=model, pricing=model_pricing(model), bounded_budget=True)
+        settings.update(model=model, pricing=model_pricing(model), bounded_budget=True,
+                        prompt_policy=2, review_required=validate_launch)
         with self.connect() as conn:
             if validate_launch:
                 self._lock_translation_launch(conn, novel_id)
@@ -2239,20 +2242,23 @@ class Database:
     def retry_failed_items(self, job_id: str, *, failed_only: bool = False) -> dict[str, Any]:
         now = utc_now()
         with self.connect() as conn:
-            if failed_only:
-                job = self._lock_translation_job(conn, job_id)
-                if job is None or job["status"] != "failed":
-                    return self._translation_job(conn, job_id) or {}
-            conn.execute(
+            job = self._lock_translation_job(conn, job_id)
+            if job is None or (failed_only and job["status"] != "failed"):
+                return self._translation_job(conn, job_id) or {}
+            retried = conn.execute(
                 f"""
                 UPDATE {self.table('translation_job_items')}
                 SET status = 'pending', error = NULL, worker_id = NULL, claimed_at = NULL,
                     heartbeat_at = NULL, lease_expires_at = NULL, updated_at = ?
                 WHERE job_id = ? AND status = 'failed'
+                    AND (provider_started_at IS NULL OR provider_finished_at IS NOT NULL)
+                    AND COALESCE(failure_category, '') NOT IN
+                        ('provider_outcome_unknown', 'timeout', 'network_error', 'provider_unavailable')
                 """,
                 (now, job_id),
             )
-            conn.execute(f"UPDATE {self.table('translation_jobs')} SET status = 'queued', updated_at = ? WHERE id = ?", (now, job_id))
+            if retried.rowcount:
+                conn.execute(f"UPDATE {self.table('translation_jobs')} SET status = 'queued', updated_at = ? WHERE id = ?", (now, job_id))
         return self.translation_job(job_id) or {}
 
     def run_next_translation_item(self, job_id: str, translator: Any) -> dict[str, Any]:
@@ -2296,6 +2302,34 @@ class Database:
 
             settings = json.loads(job["settings_json"] or "{}")
             settings["model"] = job["model"]
+            settings.setdefault("prompt_policy", 1)
+            retry_count = max(0, optional_int(settings.get("retry_count")) or 0)
+            conn.execute(
+                f"""
+                UPDATE {self.table('translation_job_items')}
+                SET status = 'failed', error = 'provider_outcome_unknown',
+                    failure_category = 'provider_outcome_unknown', worker_id = NULL,
+                    claimed_at = NULL, heartbeat_at = NULL, lease_expires_at = NULL,
+                    finished_at = ?, updated_at = ?
+                WHERE job_id = ? AND status = 'running'
+                    AND (lease_expires_at IS NULL OR lease_expires_at < ?)
+                    AND provider_started_at IS NOT NULL
+                """,
+                (now, now, job_id, now),
+            )
+            conn.execute(
+                f"""
+                UPDATE {self.table('translation_job_items')}
+                SET status = 'failed', error = 'worker_lease_expired',
+                    failure_category = 'worker_lease_expired', worker_id = NULL,
+                    claimed_at = NULL, heartbeat_at = NULL, lease_expires_at = NULL,
+                    finished_at = ?, updated_at = ?
+                WHERE job_id = ? AND status = 'running'
+                    AND (lease_expires_at IS NULL OR lease_expires_at < ?)
+                    AND provider_started_at IS NULL AND attempts > ?
+                """,
+                (now, now, job_id, now, retry_count),
+            )
             stop_on_budget = bool(settings.get("stop_on_budget", True))
             max_total_budget = job["max_total_budget"]
             if stop_on_budget and max_total_budget is not None and float(job["actual_cost"] or 0) >= float(max_total_budget):
@@ -2305,7 +2339,6 @@ class Database:
                 )
                 return {"ok": True, "status": "paused", "message": "Budget reached."}
 
-            retry_count = max(0, optional_int(settings.get("retry_count")) or 0)
             if self.config.backend == "postgres":
                 item = conn.execute(
                     f"""
@@ -2314,7 +2347,8 @@ class Database:
                     WHERE job_id = ?
                         AND (
                             status = 'pending'
-                            OR (status = 'failed' AND attempts <= ? AND (failure_category IS NULL OR failure_category IN ('rate_limited','timeout','provider_unavailable','network_error','unknown')))
+                            OR (status = 'failed' AND (provider_started_at IS NULL OR provider_finished_at IS NOT NULL) AND attempts <= ?
+                            AND (failure_category IS NULL OR failure_category IN ('rate_limited','unknown')))
                             OR (status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at < ?) AND attempts <= ?)
                         )
                     ORDER BY CASE
@@ -2335,7 +2369,8 @@ class Database:
                     WHERE job_id = ?
                         AND (
                             status = 'pending'
-                            OR (status = 'failed' AND attempts <= ? AND (failure_category IS NULL OR failure_category IN ('rate_limited','timeout','provider_unavailable','network_error','unknown')))
+                            OR (status = 'failed' AND (provider_started_at IS NULL OR provider_finished_at IS NOT NULL) AND attempts <= ?
+                            AND (failure_category IS NULL OR failure_category IN ('rate_limited','unknown')))
                             OR (status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at < ?) AND attempts <= ?)
                         )
                     ORDER BY CASE
@@ -2374,6 +2409,7 @@ class Database:
                 SET status = 'running',
                     attempts = attempts + 1,
                     error = NULL,
+                    provider_started_at = NULL, provider_finished_at = NULL,
                     worker_id = ?,
                     claimed_at = COALESCE(claimed_at, ?),
                     heartbeat_at = ?,
@@ -2383,7 +2419,8 @@ class Database:
                 WHERE id = ?
                     AND (
                         status = 'pending'
-                        OR (status = 'failed' AND attempts <= ? AND (failure_category IS NULL OR failure_category IN ('rate_limited','timeout','provider_unavailable','network_error','unknown')))
+                        OR (status = 'failed' AND (provider_started_at IS NULL OR provider_finished_at IS NOT NULL) AND attempts <= ?
+                            AND (failure_category IS NULL OR failure_category IN ('rate_limited','unknown')))
                         OR (status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at < ?) AND attempts <= ?)
                     )
                 """,
@@ -2440,6 +2477,24 @@ class Database:
                 "reference_char_count": len(reference_text or ""),
             },
         }
+
+    def mark_translation_provider_started(self, job_id: str, item_id: int, worker_id: str) -> bool:
+        """Record the spend boundary durably before calling the provider."""
+        with self.connect() as conn:
+            job = self._lock_translation_job(conn, job_id)
+            if job is None or job["status"] != "running":
+                return False
+            now = utc_now()
+            cursor = conn.execute(
+                f"""
+                UPDATE {self.table('translation_job_items')}
+                SET provider_started_at = ?
+                WHERE job_id = ? AND id = ? AND worker_id = ? AND status = 'running'
+                  AND provider_started_at IS NULL AND lease_expires_at >= ?
+                """,
+                (now, job_id, item_id, worker_id, now),
+            )
+            return bool(cursor.rowcount)
 
     def heartbeat_translation_item(self, job_id: str, item_id: int, worker_id: str, lease_seconds: int = 900) -> bool:
         now = utc_now()
@@ -2517,7 +2572,10 @@ class Database:
                 )
                 telemetry = (job["model"], job["novel_id"], duration_seconds, original_chars, 0, 0, 0, False, category)
             elif error:
-                category = classify_failure_text(error)
+                ambiguous = item["provider_started_at"] and not metrics.get("provider_finished_at")
+                category = "provider_outcome_unknown" if ambiguous else classify_failure_text(error)
+                if category == "provider_outcome_unknown":
+                    error = category
                 conn.execute(
                     f"""
                     UPDATE {self.table('translation_job_items')}
@@ -2532,7 +2590,8 @@ class Database:
                 text = values["text"]
                 metrics.update(values.get("metrics") or {})
                 settings = json.loads(job["settings_json"] or "{}")
-                proposal = not settings.get("only_untranslated", True) or bool(chapter and chapter["has_english"])
+                proposal = (settings.get("review_required") or not settings.get("only_untranslated", True)
+                            or bool(chapter and chapter["has_english"]))
                 if not proposal:
                     conn.execute(
                         f"""
@@ -2649,7 +2708,8 @@ class Database:
                     WHEN status IN ('pending','running') THEN 1
                     WHEN status = 'failed'
                         AND attempts <= ?
-                        AND (failure_category IS NULL OR failure_category IN ('rate_limited','timeout','provider_unavailable','network_error','unknown'))
+                        AND (provider_started_at IS NULL OR provider_finished_at IS NOT NULL)
+                        AND (failure_category IS NULL OR failure_category IN ('rate_limited','unknown'))
                     THEN 1
                     ELSE 0
                 END) AS remaining,
@@ -4653,13 +4713,16 @@ def compact_error(exc: Any) -> str:
 def job_activity(items: list[dict[str, Any]]) -> dict[str, Any]:
     now = utc_now()
     running = [item for item in items if item.get("status") == "running"]
-    workers = {item.get("worker_id") for item in running if item.get("worker_id")}
+    workers = {item.get("worker_id") for item in running
+               if item.get("worker_id") and not timestamp_expired(item.get("lease_expires_at"), now)}
     heartbeats = [item.get("heartbeat_at") for item in running if item.get("heartbeat_at")]
     stalled = [item for item in running if timestamp_expired(item.get("lease_expires_at"), now)]
     current_chapters = sorted(int(item.get("chapter_number") or 0) for item in running if item.get("chapter_number"))
     return {
         "active_workers": len(workers),
         "running_items": len(running),
+        "awaiting_provider": sum(bool(item.get("provider_started_at")) for item in running
+                                 if not timestamp_expired(item.get("lease_expires_at"), now)),
         "current_chapter": current_chapters[0] if current_chapters else None,
         "stalled_items": len(stalled),
         "last_heartbeat_at": max(heartbeats) if heartbeats else None,
@@ -4677,7 +4740,11 @@ def job_health(job: dict[str, Any], activity: dict[str, Any], items: list[dict[s
     stalled_items = int(activity.get("stalled_items") or 0)
     actions: list[str] = []
 
-    if status == "paused":
+    if "provider_outcome_unknown" in failed_categories:
+        state = "provider_outcome_unknown"
+        message = "A provider attempt may have incurred charges. Check provider usage before authorizing a separate replacement."
+        actions = ["cancel"] if status in {"queued", "running", "paused", "failed"} else []
+    elif status == "paused":
         state = "paused"
         message = "Job is paused. Resume when ready."
         actions = ["resume", "cancel"]
@@ -4699,7 +4766,7 @@ def job_health(job: dict[str, Any], activity: dict[str, Any], items: list[dict[s
         actions = ["pause", "cancel"]
     elif "timeout" in failed_categories:
         state = "retrying"
-        message = "A provider timeout occurred; retryable chapters can continue."
+        message = "A provider timeout occurred. Reconcile provider usage before retrying the affected chapter."
         actions = ["pause", "cancel"]
     elif stalled_items:
         state = "stalled"

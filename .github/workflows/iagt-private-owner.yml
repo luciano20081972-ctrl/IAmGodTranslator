@@ -2,7 +2,7 @@ name: IAGT private-owner HTTPS and PostgreSQL 18
 
 on:
   pull_request:
-    branches: [codex/iagt-local-deploy-prep, codex/iagt-continuous-delivery-integration-01, codex/iagt-owner-translation-execution, codex/iagt-verified-release-artifact]
+    branches: [codex/iagt-local-deploy-prep, codex/iagt-continuous-delivery-integration-01, codex/iagt-owner-translation-execution, codex/iagt-verified-release-artifact, codex/iagt-translation-evaluation-01]
     paths: ['IAmGodTranslator_Render_Deploy/**', 'GodTranslator_Desktop_Companion/**', 'ops/iagt-local-deploy/**', '.github/workflows/iagt-private-owner.yml']
 
 permissions:
@@ -56,13 +56,13 @@ jobs:
         run: python IAmGodTranslator_Render_Deploy/tools/qa_owner_translation_execution.py
 
   website-gates:
-    if: github.base_ref == 'codex/iagt-owner-translation-execution' || github.base_ref == 'codex/iagt-verified-release-artifact'
+    if: github.base_ref == 'codex/iagt-owner-translation-execution' || github.base_ref == 'codex/iagt-verified-release-artifact' || github.base_ref == 'codex/iagt-translation-evaluation-01'
     uses: ./.github/workflows/a2-release-gates.yml
     with:
       review_sha: ${{ github.event.pull_request.head.sha }}
 
   desktop-gates:
-    if: github.base_ref == 'codex/iagt-owner-translation-execution' || github.base_ref == 'codex/iagt-verified-release-artifact'
+    if: github.base_ref == 'codex/iagt-owner-translation-execution' || github.base_ref == 'codex/iagt-verified-release-artifact' || github.base_ref == 'codex/iagt-translation-evaluation-01'
     uses: ./.github/workflows/iagt-desktop-delivery.yml
     with:
       review_sha: ${{ github.event.pull_request.head.sha }}
