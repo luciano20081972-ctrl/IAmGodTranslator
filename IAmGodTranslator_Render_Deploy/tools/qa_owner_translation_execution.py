@@ -108,7 +108,7 @@ def check_restore(client, db):
         assert conn.execute(f"SELECT last_value, is_called FROM {sequence}").fetchone() == before
     launch_id = str(uuid4())
     response = client.post(CREATE, json=form([1], launch_id=launch_id))
-    assert response.status_code == 500 and "could not be saved" in response.json()["detail"]
+    assert response.status_code == 503 and "restored database sequences" in response.json()["detail"]
     assert db.translation_job(launch_id) is None
     assert [str(job["id"]) for job in db.translation_jobs()] == [old_id]
     with db.connect() as conn:

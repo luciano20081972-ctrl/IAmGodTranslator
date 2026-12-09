@@ -36,7 +36,7 @@ except ModuleNotFoundError:
 
 from app.db import Database, PLATFORM_BACKUP_TABLE_NAMES, TranslationLaunchConflict
 from app import native_auth, owner_auth
-from app.translation_quality import NEW_MODELS, STANDARD_PRICES, build_prompt_payload, model_pricing, request_limits, token_cost
+from app.translation_quality import NEW_MODELS, STANDARD_PRICES, build_prompt_payload, guidance_snapshot, model_pricing, request_limits, token_cost
 from app.content_import import payload_from_uploads
 from app.acquisition import ExecutionStrategy, FixtureNovelAdapter, RateLimitPolicy
 from app.recovery import parse_uploads, recovery_request, recovery_diagnostic, reference_diagnostic
@@ -170,9 +170,21 @@ class TranslationRunner:
                 stop = asyncio.Event()
                 heartbeat = asyncio.create_task(self._heartbeat(job_id, item_id, worker_id, stop))
                 try:
-                    translator = fake_translator_async if mock else openai_translator_async
                     provider_started = time.perf_counter()
-                    result = await translator(claim["original_text"], claim.get("reference_text"), claim["settings"])
+                    if mock:
+                        result = await fake_translator_async(claim["original_text"], claim.get("reference_text"), claim["settings"])
+                    else:
+                        async def begin_provider_attempt() -> None:
+                            started = await asyncio.to_thread(
+                                self.store.mark_translation_provider_started, job_id, item_id, worker_id,
+                            )
+                            if not started:
+                                raise RuntimeError("Claim stopped before provider submission.")
+
+                        result = await openai_translator_async(
+                            claim["original_text"], claim.get("reference_text"), claim["settings"],
+                            before_submit=begin_provider_attempt,
+                        )
                     metrics.setdefault("provider_wait_seconds", time.perf_counter() - provider_started)
                     await asyncio.to_thread(
                         self.store.finish_translation_item,
@@ -186,7 +198,12 @@ class TranslationRunner:
                     )
                 except Exception as exc:
                     metrics.setdefault("provider_wait_seconds", time.perf_counter() - provider_started)
-                    if retryable_provider_error(exc):
+                    # A direct 4xx rejection is distinguishable from a transport
+                    # timeout, server failure, or an invalid result after submission.
+                    status = getattr(exc, "status_code", None)
+                    if not mock and status in {400, 401, 403, 404, 422, 429}:
+                        metrics["provider_finished_at"] = utc_now()
+                    if status == 429:
                         retry_pause = provider_backoff_seconds(exc)
                         metrics["retry_delay_seconds"] = retry_pause
                         self._open_circuit(retry_pause)
@@ -1411,6 +1428,30 @@ def update_translation_guidance(novel_id: str, payload: dict[str, Any] = Body(..
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@app.post("/api/translation/novels/{novel_id}/guidance-preview/{chapter_number}")
+def preview_translation_guidance(novel_id: str, chapter_number: int, response: Response,
+                                 payload: dict[str, Any] = Body(default={}),
+                                 _: None = Depends(require_translator)) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    original = database.chapter_text(novel_id, chapter_number, "original")
+    if not original["ok"]:
+        raise HTTPException(404, "This chapter has no Original text.")
+    try:
+        saved = database.translation_guidance(novel_id)
+        snapshot = guidance_snapshot(payload.get("glossary", saved["glossary"]),
+                                     payload.get("style_guide", saved["style_guide"]))
+        reference = (database.chapter_text(novel_id, chapter_number, "reference")["text"]
+                     if payload.get("use_reference", True) else None)
+        built = build_prompt_payload(original["text"], reference, snapshot)
+        model = payload.get("model") or (database.novel(novel_id) or {}).get("model") or "gpt-4o-mini"
+        _, reservation = request_limits(built, model_pricing(model))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"chapter_number": chapter_number, "instructions": built["instructions"],
+            "guidance": built["guidance"], "uses_reference": bool(reference),
+            "guidance_version": snapshot["guidance_version"], "budget_reservation": reservation}
+
+
 @app.get("/api/novels/{novel_id}/library")
 def library(
     request: Request,
@@ -1506,6 +1547,13 @@ def persist_translation_launch(novel_id: str, chapters: list[int], settings: dic
 def translation_launch_storage_error(exc: Exception) -> HTTPException:
     sqlstate = getattr(exc, "sqlstate", None)
     LOGGER.error("Translation launch failed error_type=%s sqlstate=%s", exc.__class__.__name__, sqlstate)
+    constraint = getattr(getattr(exc, "diag", None), "constraint_name", None)
+    if sqlstate == "23505" and constraint == "translation_job_items_pkey":
+        return HTTPException(status_code=503, detail="Translation queue item ID collision. Ask the operator to check restored database sequences.")
+    if sqlstate == "42501":
+        return HTTPException(status_code=503, detail="Translation queue storage permissions are incomplete. Ask the operator to verify database grants.")
+    if isinstance(sqlstate, str) and sqlstate.startswith("08"):
+        return HTTPException(status_code=503, detail="Translation queue storage is unreachable. Check database connectivity before retrying.")
     if sqlstate in {"42703", "42P01", "42P10"}:
         return HTTPException(status_code=503, detail="Translation queue schema is incompatible. Ask the operator to check the translation queue schema.")
     return HTTPException(status_code=500, detail="The translation job could not be saved. Check the job list before retrying.")
@@ -2491,7 +2539,9 @@ def translation_provider_result(response: Any, rates: dict[str, Any]) -> dict[st
     return {"text": text, "input_tokens": input_tokens, "output_tokens": output_tokens, "actual_cost": round(cost, 8)}
 
 
-async def openai_translator_async(original: str, reference: str | None, settings: dict[str, Any]) -> dict[str, Any]:
+async def openai_translator_async(
+    original: str, reference: str | None, settings: dict[str, Any], *, before_submit=None,
+) -> dict[str, Any]:
     prompt_started = time.perf_counter()
     request, pricing, metrics = translation_request(original, reference, settings)
     prompt_build_seconds = time.perf_counter() - prompt_started
@@ -2505,9 +2555,14 @@ async def openai_translator_async(original: str, reference: str | None, settings
         if not key:
             raise RuntimeError("Translation provider unavailable")
         async with AsyncOpenAI(api_key=key, base_url="https://api.openai.com/v1", max_retries=0) as client:
+            if before_submit is not None:
+                await before_submit()
             response = await asyncio.wait_for(client.responses.create(**request), timeout=timeout)
     else:
-        response = await asyncio.wait_for(async_openai_client().responses.create(**request), timeout=timeout)
+        client = async_openai_client()
+        if before_submit is not None:
+            await before_submit()
+        response = await asyncio.wait_for(client.responses.create(**request), timeout=timeout)
     result = translation_provider_result(response, pricing)
     result["metrics"] = {
         **metrics,

@@ -5899,3 +5899,9 @@ body[data-palette="paper"] .accent-option span::before { background: var(--accen
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+.guidance-preview {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

@@ -87,8 +87,33 @@ def relevant_glossary(glossary: str, original: str, max_lines: int = 80) -> str:
     return "\n".join(selected)
 
 
+def chapter_guidance(glossary: str, original: str) -> dict[str, Any]:
+    mandatory, global_terms, entries = [], [], []
+    for raw in glossary.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        marker, separator, text = line.partition(":")
+        if line.startswith("!"):
+            mandatory.append(line[1:].strip())
+        elif separator and marker.casefold() in {"required", "instruction", "instructions"}:
+            mandatory.append(text.strip())
+        elif separator and marker.casefold() == "global":
+            global_terms.append(text.strip())
+        elif re.fullmatch(r"[^=:]+\s+=\s+.+", line) or re.fullmatch(r"[\u3400-\u9fff][^=:]*[=:].+", line):
+            entries.append(line)
+        else:
+            # Old glossary fields also contain prose. Preserve unknown syntax as guidance.
+            mandatory.append(line)
+    terms = relevant_glossary("\n".join(entries), original)
+    return {
+        "mandatory": list(dict.fromkeys(line for line in mandatory if line)),
+        "global_terms": list(dict.fromkeys(line for line in global_terms if line)),
+        "matched_terms": terms.splitlines(),
+    }
+
+
 def build_prompt_payload(original: str, reference: str | None, settings: dict[str, Any]) -> dict[str, Any]:
-    glossary = relevant_glossary(str(settings.get("glossary") or "")[:GLOSSARY_LIMIT], original)
     guidance = [
         "Translate the Chinese source into natural literary English.",
         "The Chinese original is the source of truth. Preserve every event, negation, speaker, title and relationship.",
@@ -97,16 +122,29 @@ def build_prompt_payload(original: str, reference: str | None, settings: dict[st
     ]
     if reference:
         guidance.append("Use the reference only as guidance. The original and approved terminology take precedence.")
-    if settings.get("style_guide"):
-        guidance.append(f"Novel style and entity guidance: {str(settings['style_guide'])[:STYLE_LIMIT]}")
-    if glossary:
-        guidance.append(f"Approved glossary. Use the stated spellings and titles consistently when applicable:\n{glossary}")
+    snapshot = guidance_snapshot(settings.get("glossary"), settings.get("style_guide"))
+    if settings.get("prompt_policy") == 1:
+        sections = {"mandatory": [], "global_terms": [],
+                    "matched_terms": relevant_glossary(snapshot["glossary"], original).splitlines()}
+    else:
+        sections = chapter_guidance(snapshot["glossary"], original)
+    if sections["mandatory"]:
+        guidance.append("Mandatory translation instructions:\n" + "\n".join(sections["mandatory"]))
+    if snapshot["style_guide"]:
+        guidance.append("Novel style and entity guidance: " + snapshot["style_guide"])
+    if sections["global_terms"]:
+        guidance.append("Global terminology rules:\n" + "\n".join(sections["global_terms"]))
+    if sections["matched_terms"]:
+        guidance.append("Approved glossary. Use the stated spellings and titles consistently when applicable:\n"
+                        + "\n".join(sections["matched_terms"]))
     instructions = "\n".join(guidance)
     prompt = instructions + "\n\nChinese original:\n" + original
     if reference:
         prompt += "\n\nReference translation:\n" + reference
     return {
         "prompt": prompt,
+        "instructions": instructions,
+        "guidance": {**sections, "style_guide": snapshot["style_guide"]},
         "metrics": {
             "prompt_instruction_tokens": approximate_tokens(instructions),
             "prompt_original_tokens": approximate_tokens(original),

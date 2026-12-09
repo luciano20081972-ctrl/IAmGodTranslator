@@ -52,3 +52,45 @@ The fixture confirms that matched glossary terms and a compact entity note reach
 | gpt-6-luna | $0.0000510 | $0.0000622 | $0.0000696 | $0.00128238 |
 
 The mock and manual controls cover prompt behavior, cost math and the edition path. Paid execution and model quality acceptance require the owner to approve account access, a separate spending cap and representative text. Production merge and deployment also require separate authorization.
+
+## Chapter guidance and request recovery
+
+In Translate, add general instructions to the glossary using `Required:` or
+`!`, and terminology for every chapter using `Global:`. Use `source term =
+preferred term` for chapter-matched entries and the Style guide for literary
+direction. Legacy prose in the glossary is treated as mandatory guidance for
+new jobs. The planner bounds chapter-matched entries and rejects a chapter if
+the full prompt exceeds the existing request limit. It never drops mandatory
+rules to fit within that limit.
+
+**Preview chapter guidance** uses the current form and the same prompt builder
+as estimation and provider execution. The protected preview shows the exact
+instruction prefix, whether a reference is present and the approved-term
+selection. It returns neither chapter text nor provider configuration. The
+requested model determines the conservative reservation. Edits made after a
+job is saved apply to future jobs. Existing queued jobs retain their original
+prompt selection policy, and new queued jobs retain their saved guidance and
+policy. Newly launched translations and retranslations are review editions.
+An administrator can activate selected editions using the existing controls.
+
+A worker records its submission boundary in the queue before making the
+request. A stale claim, timed-out submission or lost response after that
+boundary must be reconciled before authorizing a separate replacement.
+Ordinary retry only includes eligible failures, including definitive rejected
+requests under the existing retry limits and budget reservations. Known 429
+responses still trigger provider backoff. An expired claim can no longer save
+a late result after a different worker recovers the job. This is a conservative
+at-most-once automatic submission policy per ambiguous attempt. A crash
+between recording the boundary and sending may require review even if no
+request reached the provider.
+
+Before any approved replacement, check the incumbent queue and restored
+sequences with the existing read-only procedure and verify the protected
+credential mount, database grants, image identity and rollback plan.
+Quiesce workers before taking a recovery snapshot or swapping application
+versions. The candidate uses existing queue columns. When rolling back to a
+version without the submission guard, leave interrupted or ambiguous jobs
+paused or cancelled under the approved procedure, retain their history and
+reconcile provider usage before any new submission. Keep all editions and
+saved guidance in the same verified database. The production provider and
+model are qualified separately from the mocked tests.
