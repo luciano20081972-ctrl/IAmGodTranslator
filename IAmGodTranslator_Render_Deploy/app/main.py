@@ -1408,7 +1408,7 @@ def model_registry() -> dict[str, object]:
 
 
 @app.get("/api/translation/novels/{novel_id}/guidance")
-def get_translation_guidance(novel_id: str, _: None = Depends(require_translator)) -> dict[str, str]:
+def get_translation_guidance(novel_id: str, _: None = Depends(require_translator)) -> dict[str, Any]:
     try:
         return database.translation_guidance(novel_id)
     except LookupError as exc:
@@ -1419,9 +1419,10 @@ def get_translation_guidance(novel_id: str, _: None = Depends(require_translator
 
 @app.put("/api/translation/novels/{novel_id}/guidance")
 def update_translation_guidance(novel_id: str, payload: dict[str, Any] = Body(...),
-                                _: None = Depends(require_translator)) -> dict[str, str]:
+                                _: None = Depends(require_translator)) -> dict[str, Any]:
     try:
-        return database.save_translation_guidance(novel_id, payload.get("glossary"), payload.get("style_guide"))
+        return database.save_translation_guidance(novel_id, payload.get("glossary"), payload.get("style_guide"),
+                                                  payload.get("glossary_json"), payload.get("defaults"))
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -1439,16 +1440,21 @@ def preview_translation_guidance(novel_id: str, chapter_number: int, response: R
     try:
         saved = database.translation_guidance(novel_id)
         snapshot = guidance_snapshot(payload.get("glossary", saved["glossary"]),
-                                     payload.get("style_guide", saved["style_guide"]))
+                                     payload.get("style_guide", saved["style_guide"]),
+                                     payload.get("glossary_json", saved["glossary_json"]))
         reference = (database.chapter_text(novel_id, chapter_number, "reference")["text"]
                      if payload.get("use_reference", True) else None)
-        built = build_prompt_payload(original["text"], reference, snapshot)
+        previous = (database.previous_translation_context(novel_id, chapter_number)
+                    if payload.get("use_previous_original") is True else "")
+        built = build_prompt_payload(original["text"], reference, {
+            **snapshot, "chapter_number": chapter_number, "previous_original": previous,
+        })
         model = payload.get("model") or (database.novel(novel_id) or {}).get("model") or "gpt-4o-mini"
         _, reservation = request_limits(built, model_pricing(model))
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {"chapter_number": chapter_number, "instructions": built["instructions"],
-            "guidance": built["guidance"], "uses_reference": bool(reference),
+            "guidance": built["guidance"], "uses_reference": bool(reference), "uses_previous_original": bool(previous),
             "guidance_version": snapshot["guidance_version"], "budget_reservation": reservation}
 
 

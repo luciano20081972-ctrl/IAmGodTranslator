@@ -186,6 +186,40 @@ def check_provider_and_api(db: Database) -> dict:
     return {"mocked_responses": "PASS", "authorized_job_review": "PASS", "unauthorized_activation": "PASS"}
 
 
+def check_structured_glossary(db: Database) -> dict:
+    novel = "structured-glossary-fixture"
+    db.save_novel_metadata(novel, {"title": "Structured glossary"})
+    for chapter in (1, 2):
+        db.upsert_chapter(novel, chapter, f"Chapter {chapter}", SOURCE, None, None, None)
+    entries = json.dumps([
+        {"source": "黎月", "preferred": "Approved character", "category": "name", "status": "approved", "last": 1},
+        {"source": "白鹿王室", "preferred": "Draft title", "category": "royal house", "status": "draft"},
+    ], ensure_ascii=False)
+    defaults = {"model": "gpt-4o-mini", "speed_preset": "careful",
+                "use_reference": False, "only_untranslated": True, "use_previous_original": True}
+    saved = db.save_translation_guidance(novel, "", "", entries, defaults)
+    assert db.translation_guidance(novel)["defaults"] == defaults
+    try:
+        db.save_translation_guidance(novel, "", "", '[{}]')
+    except ValueError:
+        assert db.translation_guidance(novel) == saved
+    else:
+        raise AssertionError("Malformed glossary saved")
+    job_id = db.create_translation_job(novel, [1, 2], defaults, validate_launch=True)["id"]
+    db.save_translation_guidance(novel, "", "", "")
+    for chapter in (1, 2):
+        claim = db.claim_translation_item(job_id, "glossary-worker")
+        assert claim["chapter_number"] == chapter
+        assert claim["settings"]["glossary_version"] == saved["glossary_version"]
+        prompt = build_prompt_payload(SOURCE, None, claim["settings"])["prompt"]
+        assert ("Approved character" in prompt) == (chapter == 1)
+        assert "Draft title" not in prompt
+        assert ("Previous chapter excerpt" in prompt) == (chapter == 2)
+        assert "previous_original" not in db.translation_job(job_id)["settings"]
+        db.finish_translation_item(job_id, claim["item_id"], "glossary-worker", result=NEW)
+    return {"structured_glossary_snapshot": "PASS", "saved_novel_defaults": "PASS"}
+
+
 def check_submission_recovery(db: Database) -> dict:
     from app import main
 
@@ -354,5 +388,5 @@ if __name__ == "__main__":
         store.initialize()
         launch_store = Database(f"sqlite:///{Path(root) / 'launch.sqlite3'}")
         launch_store.initialize()
-        print(json.dumps({**check_store(store), **check_provider_and_api(store), **check_submission_recovery(store),
+        print(json.dumps({**check_store(store), **check_provider_and_api(store), **check_structured_glossary(store), **check_submission_recovery(store),
                           "launch_recovery": check_launch_recovery(launch_store)}, indent=2))

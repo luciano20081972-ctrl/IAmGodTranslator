@@ -17,7 +17,7 @@ from typing import Any, Iterator
 
 
 from app.translation_quality import (
-    PROPOSAL_PREFIX, build_prompt_payload, guidance_snapshot, model_pricing, request_limits, token_cost,
+    PROPOSAL_PREFIX, build_prompt_payload, guidance_snapshot, model_pricing, novel_translation_defaults, request_limits, token_cost,
 )
 
 
@@ -1701,7 +1701,21 @@ class Database:
             "skipped_existing_count": len(skipped),
         }
 
-    def translation_candidates(self, novel_id: str, chapters: list[int], only_untranslated: bool = True, require_original: bool = True, *, include_text: bool = False) -> list[dict[str, Any]]:
+    def previous_translation_context(self, novel_id: str, chapter_number: int, conn: Any = None) -> str:
+        if chapter_number <= 1:
+            return ""
+        if conn is None:
+            with self.connect() as connection:
+                return self.previous_translation_context(novel_id, chapter_number, connection)
+        row = conn.execute(
+            f"""SELECT SUBSTR(original_text, CASE WHEN LENGTH(original_text) > 900
+                       THEN LENGTH(original_text) - 899 ELSE 1 END) AS excerpt
+                FROM {self.table('chapters')} WHERE novel_id = ? AND chapter_number = ?""",
+            (novel_id, chapter_number - 1),
+        ).fetchone()
+        return (row["excerpt"] or "").strip() if row is not None else ""
+
+    def translation_candidates(self, novel_id: str, chapters: list[int], only_untranslated: bool = True, require_original: bool = True, *, include_text: bool = False, include_previous: bool = False) -> list[dict[str, Any]]:
         if not chapters:
             return []
         placeholders = ",".join("?" for _ in chapters)
@@ -1713,12 +1727,16 @@ class Database:
                 SELECT c.chapter_number, c.title,
                     c.original_text, c.reference_text, c.ai_text,
                     c.original_char_count, c.reference_char_count, c.ai_char_count,
-                    CASE WHEN {english_exists} THEN 1 ELSE 0 END AS has_english
+                    CASE WHEN {english_exists} THEN 1 ELSE 0 END AS has_english,
+                    SUBSTR(p.original_text, CASE WHEN LENGTH(p.original_text) > 900
+                        THEN LENGTH(p.original_text) - 899 ELSE 1 END) AS previous_original
                 FROM {self.table('chapters')} c
+                LEFT JOIN {self.table('chapters')} p
+                    ON ? = 1 AND p.novel_id = c.novel_id AND p.chapter_number = c.chapter_number - 1
                 WHERE c.novel_id = ? AND c.chapter_number IN ({placeholders})
                 ORDER BY c.chapter_number
                 """,
-                tuple([novel_id] + chapters),
+                (int(include_previous), novel_id, *chapters),
             ).fetchall()
         for row in rows:
             has_original = readable(row["original_text"])
@@ -1743,6 +1761,8 @@ class Database:
                 "eligible": eligible,
                 "skip_reason": reason,
             })
+            if include_previous:
+                rows_out[-1]["previous_original"] = (row["previous_original"] or "").strip()
             if include_text:
                 rows_out[-1].update(original_text=row["original_text"], reference_text=row["reference_text"])
         return rows_out
@@ -1856,7 +1876,7 @@ class Database:
             "timeout_count": int(row["timeout_count"] or 0) if row else 0,
         }
 
-    def translation_guidance(self, novel_id: str) -> dict[str, str]:
+    def translation_guidance(self, novel_id: str) -> dict[str, Any]:
         profile_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"iagt:novel-guidance:{novel_id}"))
         with self.connect() as conn:
             row = conn.execute(
@@ -1871,12 +1891,19 @@ class Database:
             raise LookupError("Novel not found.")
         if row["settings_json"]:
             profile = parse_json_object(row["settings_json"])
-            return guidance_snapshot(profile.get("glossary"), profile.get("style_guide"))
+            return {**guidance_snapshot(profile.get("glossary"), profile.get("style_guide"), profile.get("glossary_json")),
+                    **({"defaults": profile["defaults"]} if profile.get("defaults") else {})}
         metadata = parse_json_object(row["metadata_json"])
         return guidance_snapshot(metadata.get("glossary"), metadata.get("style_guide"))
 
-    def save_translation_guidance(self, novel_id: str, glossary: Any, style_guide: Any) -> dict[str, str]:
-        guidance = guidance_snapshot(glossary, style_guide)
+    def save_translation_guidance(self, novel_id: str, glossary: Any, style_guide: Any,
+                                  glossary_json: Any = None, defaults: Any = None) -> dict[str, Any]:
+        previous = self.translation_guidance(novel_id)
+        guidance = guidance_snapshot(glossary, style_guide,
+                                     previous["glossary_json"] if glossary_json is None else glossary_json)
+        saved_defaults = novel_translation_defaults(defaults) if defaults is not None else previous.get("defaults")
+        if saved_defaults:
+            guidance["defaults"] = saved_defaults
         profile_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"iagt:novel-guidance:{novel_id}"))
         now = utc_now()
         profile_id_type = "UUID" if self.config.backend == "postgres" else "TEXT"
@@ -1933,7 +1960,8 @@ class Database:
     def estimate_translation(self, novel_id: str, chapters: list[int], settings: dict[str, Any]) -> dict[str, Any]:
         settings = normalized_translation_settings(settings)
         profile = self.translation_guidance(novel_id)
-        guidance = guidance_snapshot(settings.get("glossary", profile["glossary"]), settings.get("style_guide", profile["style_guide"]))
+        guidance = guidance_snapshot(settings.get("glossary", profile["glossary"]), settings.get("style_guide", profile["style_guide"]),
+                                    settings.get("glossary_json", profile["glossary_json"]))
         settings.update(guidance, prompt_policy=2)
         rows = self.translation_candidates(
             novel_id,
@@ -1941,6 +1969,7 @@ class Database:
             only_untranslated=bool(settings.get("only_untranslated", True)),
             require_original=True,
             include_text=True,
+            include_previous=settings.get("use_previous_original") is True,
         )
         use_reference = bool(settings.get("use_reference", True))
         model = settings.get("model") or (self.novel(novel_id) or {}).get("model") or "gpt-4o-mini"
@@ -1950,6 +1979,7 @@ class Database:
         eligible = []
         for row in rows:
             original = row.pop("original_text")
+            previous = row.pop("previous_original", "")
             reference = row.pop("reference_text") if use_reference else None
             row.pop("reference_text", None)
             if not row["eligible"]:
@@ -1957,7 +1987,7 @@ class Database:
             if estimate_limit and len(eligible) >= estimate_limit:
                 row.update(eligible=False, skip_reason="outside_queue_depth")
                 continue
-            prompt = build_prompt_payload(original, reference, settings)
+            prompt = build_prompt_payload(original, reference, {**settings, "chapter_number": row["chapter_number"], "previous_original": previous})
             try:
                 _, reserve = request_limits(prompt, pricing)
             except ValueError:
@@ -2058,6 +2088,7 @@ class Database:
         settings.pop("_launch_fingerprint", None)
         settings.pop("prompt_policy", None)
         settings.pop("review_required", None)
+        settings.pop("previous_original", None)
         job_id = str(uuid.uuid4())
         if validate_launch and launch_id is not None:
             try:
@@ -2069,7 +2100,8 @@ class Database:
                 json.dumps(request_settings, sort_keys=True).encode()
             ).hexdigest()
         profile = self.translation_guidance(novel_id)
-        settings.update(guidance_snapshot(settings.get("glossary", profile["glossary"]), settings.get("style_guide", profile["style_guide"])))
+        settings.update(guidance_snapshot(settings.get("glossary", profile["glossary"]), settings.get("style_guide", profile["style_guide"]),
+                                    settings.get("glossary_json", profile["glossary_json"])))
         estimate = self.estimate_translation(novel_id, chapters, settings)
         eligible = [row for row in estimate["items"] if row["eligible"]]
         batch_size = int(settings.get("batch_size") or len(eligible) or 0)
@@ -2444,6 +2476,10 @@ class Database:
                 f"SELECT * FROM {self.table('chapters')} WHERE novel_id = ? AND chapter_number = ?",
                 (job["novel_id"], item["chapter_number"]),
             ).fetchone()
+            settings["previous_original"] = (
+                self.previous_translation_context(job["novel_id"], int(item["chapter_number"]), conn)
+                if settings.get("use_previous_original") is True else ""
+            )
             chapter_load_seconds = time.perf_counter() - chapter_load_started
 
         max_per_chapter_budget = job["max_per_chapter_budget"]
@@ -2453,6 +2489,7 @@ class Database:
             skip_error = "missing_original"
         else:
             skip_error = None
+        settings["chapter_number"] = int(item["chapter_number"])
         use_reference = bool(settings.get("use_reference", True))
         original_text = chapter["original_text"] if chapter is not None else ""
         reference_text = chapter["reference_text"] if chapter is not None and use_reference else None
