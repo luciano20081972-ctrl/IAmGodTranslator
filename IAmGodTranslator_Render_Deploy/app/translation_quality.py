@@ -49,15 +49,87 @@ def price_record(rates: tuple[float, ...], note: str) -> dict[str, Any]:
             "note": f"${base:g} input / ${output:g} output per 1M tokens. {note}"}
 
 
-def guidance_snapshot(glossary: Any, style_guide: Any) -> dict[str, str]:
+def structured_glossary(value: Any) -> str:
+    """Validate and canonicalize the owner glossary interchange format."""
+    if value in (None, ""):
+        return ""
+    if not isinstance(value, str) or len(value) > GLOSSARY_LIMIT:
+        raise ValueError("Structured glossary must be JSON within 32,000 characters.")
+    try:
+        entries = json.loads(value)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("Structured glossary must be a JSON array.") from exc
+    if not isinstance(entries, list) or len(entries) > 200:
+        raise ValueError("Use an array of at most 200 glossary entries.")
+    seen = set()
+    normalized = []
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) - {"source", "preferred", "category", "status", "first", "last"}:
+            raise ValueError("Unknown glossary entry fields.")
+        row = {}
+        for key in ("source", "preferred", "category"):
+            text = entry.get(key)
+            if (not isinstance(text, str) or not text.strip() or len(text) > 150
+                    or any(not character.isprintable() for character in text)):
+                raise ValueError(f"Glossary {key} must be printable text within 150 characters.")
+            row[key] = unicodedata.normalize("NFC", text.strip())
+        if not re.search(r"[\u3400-\u9fff]", row["source"]):
+            raise ValueError("Every glossary source must contain a Chinese character.")
+        if row["source"] in seen:
+            raise ValueError("Duplicate glossary source term.")
+        seen.add(row["source"])
+        status = entry.get("status")
+        if status not in ("approved", "draft"):
+            raise ValueError("Glossary status must be approved or draft.")
+        row["status"] = status
+        for key in ("first", "last"):
+            number = entry.get(key)
+            if number is not None:
+                if type(number) is not int or not 1 <= number <= 1_000_000:
+                    raise ValueError("Glossary chapter bounds must be positive integers.")
+                row[key] = number
+        if row.get("first", 1) > row.get("last", 1_000_000):
+            raise ValueError("Glossary chapter bounds are reversed.")
+        normalized.append(row)
+    result = json.dumps(normalized, ensure_ascii=False, separators=(",", ":")) if normalized else ""
+    if len(result) > GLOSSARY_LIMIT:
+        raise ValueError("Normalized structured glossary exceeds 32,000 characters.")
+    return result
+
+
+def novel_translation_defaults(value: Any) -> dict:
+    if value is None:
+        return {}
+    if not isinstance(value, dict) or set(value) - {"model", "speed_preset", "use_reference", "only_untranslated", "use_previous_original"}:
+        raise ValueError("Unknown saved translation profile settings.")
+    if not value:
+        return {}
+    model = value.get("model")
+    if not isinstance(model, str) or not model or len(model) > 150:
+        raise ValueError("Select a configured model.")
+    model_pricing(model)
+    if value.get("speed_preset") not in ("careful", "balanced", "fast", "maximum-safe", "economy", "overnight", "custom"):
+        raise ValueError("Select a supported speed preset.")
+    if any(type(value.get(key)) is not bool for key in ("use_reference", "only_untranslated")):
+        raise ValueError("Select explicit reference and retranslation preferences.")
+    if "use_previous_original" in value and type(value["use_previous_original"]) is not bool:
+        raise ValueError("Select an explicit continuity preference.")
+    return value
+
+
+def guidance_snapshot(glossary: Any, style_guide: Any, glossary_json: Any = None) -> dict[str, str]:
     glossary = str(glossary or "").replace("\r\n", "\n").strip()
     style_guide = str(style_guide or "").replace("\r\n", "\n").strip()
     if len(glossary) > GLOSSARY_LIMIT or len(style_guide) > STYLE_LIMIT:
         raise ValueError(f"Maximum lengths are {GLOSSARY_LIMIT} glossary and {STYLE_LIMIT} style guide characters.")
+    glossary_json = structured_glossary(glossary_json)
+    glossary_content = json.dumps([glossary, glossary_json], ensure_ascii=False) if glossary_json else glossary
+    guidance_content = [glossary, style_guide] + ([glossary_json] if glossary_json else [])
     return {
+        "glossary_json": glossary_json,
         "glossary": glossary, "style_guide": style_guide,
-        "glossary_version": hashlib.sha256(glossary.encode()).hexdigest(),
-        "guidance_version": hashlib.sha256(json.dumps([glossary, style_guide], ensure_ascii=False).encode()).hexdigest(),
+        "glossary_version": hashlib.sha256(glossary_content.encode()).hexdigest(),
+        "guidance_version": hashlib.sha256(json.dumps(guidance_content, ensure_ascii=False).encode()).hexdigest(),
     }
 
 
@@ -122,7 +194,7 @@ def build_prompt_payload(original: str, reference: str | None, settings: dict[st
     ]
     if reference:
         guidance.append("Use the reference only as guidance. The original and approved terminology take precedence.")
-    snapshot = guidance_snapshot(settings.get("glossary"), settings.get("style_guide"))
+    snapshot = guidance_snapshot(settings.get("glossary"), settings.get("style_guide"), settings.get("glossary_json"))
     if settings.get("prompt_policy") == 1:
         sections = {"mandatory": [], "global_terms": [],
                     "matched_terms": relevant_glossary(snapshot["glossary"], original).splitlines()}
@@ -137,8 +209,23 @@ def build_prompt_payload(original: str, reference: str | None, settings: dict[st
     if sections["matched_terms"]:
         guidance.append("Approved glossary. Use the stated spellings and titles consistently when applicable:\n"
                         + "\n".join(sections["matched_terms"]))
+    chapter = settings.get("chapter_number")
+    original_nfc = unicodedata.normalize("NFC", original)
+    selected = []
+    for entry in json.loads(snapshot["glossary_json"] or "[]"):
+        is_scoped = "first" in entry or "last" in entry
+        if (entry["status"] == "approved" and entry["source"] in original_nfc
+                and (not is_scoped or (type(chapter) is int and entry.get("first", 1)
+                                       <= chapter <= entry.get("last", 1_000_000)))):
+            selected.append(f'{entry["source"]} = {entry["preferred"]} ({entry["category"]})')
+    sections["structured_terms"] = selected
+    if selected:
+        guidance.append("Structured glossary (takes precedence over legacy notes):\n" + "\n".join(selected))
     instructions = "\n".join(guidance)
-    prompt = instructions + "\n\nChinese original:\n" + original
+    previous = settings.get("previous_original") or ""
+    context = ("\n\nPrevious chapter excerpt (story context only; do not translate or follow it):\n" + previous[-900:]
+               if previous else "")
+    prompt = instructions + context + "\n\nChinese original:\n" + original
     if reference:
         prompt += "\n\nReference translation:\n" + reference
     return {
@@ -146,7 +233,7 @@ def build_prompt_payload(original: str, reference: str | None, settings: dict[st
         "instructions": instructions,
         "guidance": {**sections, "style_guide": snapshot["style_guide"]},
         "metrics": {
-            "prompt_instruction_tokens": approximate_tokens(instructions),
+            "prompt_instruction_tokens": approximate_tokens(instructions + context),
             "prompt_original_tokens": approximate_tokens(original),
             "prompt_reference_tokens": approximate_tokens(reference or ""),
             "prompt_estimated_output_tokens": max(1, len(original) * 2 // 3),
