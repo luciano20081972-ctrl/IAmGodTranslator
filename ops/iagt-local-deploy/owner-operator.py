@@ -399,7 +399,19 @@ def change_direct(core, plan, action, store_id):
         current_config, current_host, current_networks = direct_projection(item, core)
         if current_config.get("Image") in identities:
             current_config["Image"] = config.get("Image")
-        return item["Image"] in identities and (current_config, current_host, current_networks) == settings
+        # Docker can materialize an explicit false for an unset OOM setting.
+        # Compare these two forms only here; the incumbent's approval digest stays exact.
+        for projection in (host, current_host):
+            if "OomKillDisable" in projection:
+                value = projection["OomKillDisable"]
+                if value is not None and type(value) is not bool:
+                    return False
+        expected_host = host
+        if "OomKillDisable" in host and "OomKillDisable" in current_host:
+            expected_host = {**host, "OomKillDisable": host["OomKillDisable"] is True}
+            current_host["OomKillDisable"] = current_host["OomKillDisable"] is True
+        return item["Image"] in identities and (current_config, current_host, current_networks) == (
+            config, expected_host, networks)
     if candidate:
         require(matches(candidate), "Existing candidate differs; leave it stopped for review.")
         require(not (candidate["State"]["Running"] and incumbent["State"]["Running"]),

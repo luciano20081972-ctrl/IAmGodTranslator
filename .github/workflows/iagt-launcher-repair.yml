@@ -1,0 +1,24 @@
+name: IAGT launcher repair
+
+on:
+  pull_request:
+    branches: [codex/iagt-glossary-profiles-01]
+    paths:
+      - 'ops/iagt-local-deploy/owner-operator.py'
+      - 'ops/iagt-local-deploy/tests/check_operator_reliability.py'
+      - '.github/workflows/iagt-launcher-repair.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  operator:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - run: python3 -B ops/iagt-local-deploy/tests/check_operator_reliability.py
+      - run: python3 -B ops/iagt-local-deploy/tests/check_operator_reliability.py --docker
