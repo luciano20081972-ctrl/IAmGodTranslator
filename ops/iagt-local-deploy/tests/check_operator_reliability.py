@@ -118,7 +118,7 @@ class DirectTests(unittest.TestCase):
     def inputs(self, core, plan, store, *, for_rollback=False):
         existing = self.inspect(self.candidate["Id"]) if self.created else None
         return self.inspect(self.previous["Id"]), existing, (
-            self.candidate["Config"]["Labels"] if for_rollback else op.direct_projection(self.candidate))
+            self.candidate["Config"]["Labels"] if for_rollback else op.direct_projection(self.previous))
 
     def create(self, name, settings):
         self.events.append("create")
@@ -141,6 +141,27 @@ class DirectTests(unittest.TestCase):
     def operations(self):
         return patch.dict(op.change_direct.__globals__, direct_candidate=self.inputs, create_container=self.create,
                           start_container=self.start, stop_container=self.stop)
+
+    def test_docker_materializes_disabled_flag_without_configuration_drift(self):
+        self.previous["HostConfig"]["OomKillDisable"] = None
+        self.candidate["HostConfig"]["OomKillDisable"] = False
+        with self.operations():
+            op.change_direct(self.core, self.plan, "Deploy", self.candidate["Image"])
+        self.assertEqual(self.events, ["create", "stop-incumbent", "start-candidate"])
+        self.assertIsNone(self.previous["HostConfig"]["OomKillDisable"])
+
+    def test_oom_normalization_still_rejects_configuration_drift(self):
+        for field, value in (("OomKillDisable", True), ("OomKillDisable", 0),
+                             ("Privileged", True), ("Memory", 0)):
+            with self.subTest(field=field, value=value):
+                self.setUp()
+                self.previous["HostConfig"]["OomKillDisable"] = None
+                self.candidate["HostConfig"].update({"OomKillDisable": False, field: value})
+                with self.operations(), self.assertRaisesRegex(op.Refused, "Docker changed"):
+                    op.change_direct(self.core, self.plan, "Deploy", self.candidate["Image"])
+                self.assertEqual(self.events, ["create"])
+                self.assertTrue(self.previous["State"]["Running"])
+                self.assertFalse(self.candidate["State"]["Running"])
 
     def test_interrupted_create_and_repeated_deploy(self):
         self.created = True
