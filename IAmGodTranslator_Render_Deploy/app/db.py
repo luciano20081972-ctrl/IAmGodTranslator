@@ -17,7 +17,7 @@ from typing import Any, Iterator
 
 
 from app.translation_quality import (
-    PROPOSAL_PREFIX, build_prompt_payload, guidance_snapshot, model_pricing, novel_translation_defaults, request_limits, token_cost,
+    PROPOSAL_PREFIX, output_problem, build_prompt_payload, guidance_snapshot, model_pricing, novel_translation_defaults, request_limits, token_cost,
 )
 
 
@@ -547,12 +547,18 @@ class Database:
                 if column not in existing:
                     conn.execute(f"ALTER TABLE {self.table(table)} ADD COLUMN {column} {definition}")
         self._translation_queue_migrations(conn, apply=True)
-        progress = self.table("reading_progress")
-        if self.config.backend == "postgres":
-            conn.execute(f"ALTER TABLE {progress} ADD COLUMN IF NOT EXISTS locator_json TEXT")
-        elif "locator_json" not in self.columns(conn, "reading_progress"):
-            conn.execute(f"ALTER TABLE {progress} ADD COLUMN locator_json TEXT")
+        self.prepare_reading_progress(conn, apply=True)
         self._migrate_ai_text_to_english_editions(conn)
+
+    def prepare_reading_progress(self, conn, *, apply=False):
+        columns = self.columns(conn, "reading_progress")
+        if not {"chapter_number", "novel_id", "user_id"} <= set(columns):
+            raise ValueError("Unknown reading_progress table")
+        missing = "locator_json" not in columns
+        if apply and missing:
+            guard = "IF NOT EXISTS " if self.config.backend == "postgres" else ""
+            conn.execute(f"ALTER TABLE {self.table('reading_progress')} ADD COLUMN {guard}locator_json TEXT")
+        return {"reading_progress": ["locator_json"] if missing else []}
 
     def prepare_translation_queue(self, *, apply: bool = False) -> dict[str, list[str]]:
         with self.connect() as conn:
@@ -1261,7 +1267,7 @@ class Database:
         with self.connect() as conn:
             row = conn.execute(
                 f"""
-                SELECT edition_type, source_label
+                SELECT edition_type, source_label, text
                 FROM {self.table('chapter_editions')}
                 WHERE novel_id = ? AND chapter_number = ? AND edition_key = ?
                 """,
@@ -1269,6 +1275,13 @@ class Database:
             ).fetchone()
             if row is None:
                 raise ValueError("Edition not found.")
+            if row["edition_type"] == "AI" or edition_key.startswith(PROPOSAL_PREFIX):
+                original = conn.execute(
+                    f"SELECT original_text FROM {self.table('chapters')} WHERE novel_id = ? AND chapter_number = ?",
+                    (novel_id, int(chapter_number)),
+                ).fetchone()
+                if not original or output_problem(row["text"], original["original_text"] or ""):
+                    raise ValueError("Translation failed output checks. Keep the existing edition.")
             conn.execute(
                 f"UPDATE {self.table('chapter_editions')} SET is_default = 0, updated_at = ? WHERE novel_id = ? AND chapter_number = ? AND language = 'en'",
                 (now, novel_id, int(chapter_number)),
@@ -1976,6 +1989,8 @@ class Database:
         pricing = model_pricing(model)
         original_tokens = reference_tokens = instruction_tokens = input_tokens = output_tokens = 0
         estimate_limit = settings.get("batch_size")
+        total_cap, chapter_cap = settings["max_total_budget"], settings["max_per_chapter_budget"]
+        rolling = settings.get("rolling_budget") is True and total_cap is not None and chapter_cap is not None
         eligible = []
         for row in rows:
             original = row.pop("original_text")
@@ -1989,9 +2004,15 @@ class Database:
                 continue
             prompt = build_prompt_payload(original, reference, {**settings, "chapter_number": row["chapter_number"], "previous_original": previous})
             try:
-                _, reserve = request_limits(prompt, pricing)
+                _, reserve = request_limits(prompt, pricing, model)
             except ValueError:
                 row.update(eligible=False, skip_reason="chapter_prompt_too_large")
+                continue
+            if prompt["guidance"]["conflicts"]:
+                row.update(eligible=False, skip_reason="glossary_conflict")
+                continue
+            if rolling and reserve > min(total_cap, chapter_cap):
+                row.update(eligible=False, skip_reason="chapter_over_cap", budget_reservation=reserve)
                 continue
             metrics = prompt["metrics"]
             original_tokens += metrics["prompt_original_tokens"]
@@ -2011,7 +2032,6 @@ class Database:
         estimated_cost = token_cost(input_tokens, output_tokens, pricing["input"], pricing["output"])
         reservation = round(sum(row["budget_reservation"] for row in eligible), 8)
         largest_reservation = max((row["budget_reservation"] for row in eligible), default=0)
-        total_cap, chapter_cap = settings["max_total_budget"], settings["max_per_chapter_budget"]
         performance = self.performance_summary(model, novel_id)
         speed = speed_estimate(len(eligible), settings, performance)
         return {
@@ -2032,7 +2052,8 @@ class Database:
             "pricing_note": pricing["note"],
             "budget_reservation": reservation,
             "max_item_reservation": largest_reservation,
-            "within_budget": ((total_cap is None or reservation <= total_cap)
+            "rolling_budget": rolling,
+            "within_budget": ((rolling or total_cap is None or reservation <= total_cap)
                               and (chapter_cap is None or largest_reservation <= chapter_cap)),
             "glossary_version": guidance["glossary_version"],
             "guidance_version": guidance["guidance_version"],
@@ -2108,7 +2129,7 @@ class Database:
         now = utc_now()
         model = estimate["model"]
         settings.update(model=model, pricing=model_pricing(model), bounded_budget=True,
-                        prompt_policy=2, review_required=validate_launch)
+                        rolling_budget=estimate["rolling_budget"], prompt_policy=2, review_required=validate_launch)
         with self.connect() as conn:
             if validate_launch:
                 self._lock_translation_launch(conn, novel_id)
@@ -2223,6 +2244,20 @@ class Database:
         with self.connect() as conn:
             return self._translation_job(conn, job_id)
 
+    def _budget_usage(self, conn, job_id, rolling):
+        # A settled attempt releases its unused maximum. Earlier attempts and
+        # unknown outcomes retain the entire reservation across worker restarts.
+        settled = """CASE WHEN status IN ('completed','failed','cancelled') AND actual_cost IS NOT NULL
+                          AND failure_category IS DISTINCT FROM 'provider_outcome_unknown'
+                          THEN (attempts - 1) * estimated_cost + actual_cost
+                          ELSE attempts * estimated_cost END""" if rolling else "attempts * estimated_cost"
+        row = conn.execute(
+            f"SELECT SUM({settled}) AS exposure, SUM(actual_cost) AS charged, "
+            f"SUM(CASE WHEN status='running' THEN 1 ELSE 0 END) AS busy "
+            f"FROM {self.table('translation_job_items')} WHERE job_id = ?", (job_id,)
+        ).fetchone()
+        return round(float(row["exposure"] or 0), 8), round(float(row["charged"] or 0), 8), bool(row["busy"])
+
     def _translation_job(self, conn: Any, job_id: str) -> dict[str, Any] | None:
         job = conn.execute(f"SELECT * FROM {self.table('translation_jobs')} WHERE id = ?", (job_id,)).fetchone()
         if job is None:
@@ -2240,12 +2275,16 @@ class Database:
                 prompt_estimated_output_tokens
             FROM {self.table('translation_job_items')}
             WHERE job_id = ?
-            ORDER BY chapter_number
+            ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'failed' THEN 1 ELSE 2 END, chapter_number
             LIMIT 500
             """,
             (job_id,),
         ).fetchall()
         payload = public_job_row(job)
+        exposure, charged, _ = self._budget_usage(conn, job_id, payload["settings"].get("rolling_budget"))
+        payload["reserved_cost"] = max(0, round(exposure - charged, 8))
+        cap = payload["max_total_budget"]
+        payload["remaining_budget"] = None if cap is None else max(0, round(cap - exposure, 8))
         payload["items"] = [dict(row) for row in items]
         payload["activity"] = job_activity(payload["items"])
         payload["health"] = job_health(payload, payload["activity"], payload["items"])
@@ -2265,7 +2304,7 @@ class Database:
                     UPDATE {self.table('translation_job_items')}
                     SET status = 'cancelled', worker_id = NULL, claimed_at = NULL,
                         heartbeat_at = NULL, lease_expires_at = NULL, updated_at = ?
-                    WHERE job_id = ? AND status IN ('pending', 'running', 'failed')
+                    WHERE job_id = ? AND (status = 'pending' OR (status = 'running' AND provider_started_at IS NULL))
                     """,
                     (now, job_id),
                 )
@@ -2284,6 +2323,7 @@ class Database:
                     heartbeat_at = NULL, lease_expires_at = NULL, updated_at = ?
                 WHERE job_id = ? AND status = 'failed'
                     AND (provider_started_at IS NULL OR provider_finished_at IS NOT NULL)
+                    AND COALESCE(actual_cost, 0) = 0
                     AND COALESCE(failure_category, '') NOT IN
                         ('provider_outcome_unknown', 'timeout', 'network_error', 'provider_unavailable')
                 """,
@@ -2419,14 +2459,15 @@ class Database:
                 return {"ok": True, "status": "empty", "job": refreshed}
 
             if settings.get("bounded_budget"):
-                spent = conn.execute(
-                    f"SELECT SUM(attempts * estimated_cost) AS reserved FROM {self.table('translation_job_items')} WHERE job_id = ?",
-                    (job_id,),
-                ).fetchone()
+                rolling = settings.get("rolling_budget")
+                exposure, _, busy = self._budget_usage(conn, job_id, rolling)
+                if rolling and busy and round(exposure + float(item["estimated_cost"]), 8) > float(max_total_budget):
+                    # Let the other worker settle its charge and claim the next item.
+                    return {"ok": True, "status": "waiting_for_settlement"}
                 # Reserve one bounded request per attempt, including ambiguous transport failures.
                 per_chapter = job["max_per_chapter_budget"]
                 next_reservation = float(item["estimated_cost"])
-                if ((max_total_budget is not None and round(float(spent["reserved"] or 0) + next_reservation, 8) > float(max_total_budget))
+                if ((max_total_budget is not None and round(exposure + next_reservation, 8) > float(max_total_budget))
                     or (per_chapter is not None and round((int(item["attempts"]) + 1) * next_reservation, 8) > float(per_chapter))):
                     conn.execute(
                         f"UPDATE {self.table('translation_jobs')} SET status = 'paused', error = 'budget_reached', updated_at = ? WHERE id = ?",
@@ -2582,8 +2623,7 @@ class Database:
             if timestamp_expired(item["lease_expires_at"], now):
                 return {"ok": False, "status": "stale_claim", "message": "Claim lease expired before save."}
 
-            if job["status"] == "cancelled":
-                return {"ok": True, "status": "cancelled", "message": "Job was cancelled before save."}
+            cancelled = job["status"] == "cancelled"
             lock = " FOR UPDATE" if self.config.backend == "postgres" else ""
             chapter = conn.execute(
                 f"SELECT c.original_text, c.reference_text, {self._english_exists_sql('c')} AS has_english "
@@ -2593,8 +2633,17 @@ class Database:
             original_chars = len(chapter["original_text"] or "") if chapter else 0
             duration_seconds = seconds_between(item["started_at"], now)
             values = translation_result_values(result) if not (error or skipped_error) else None
-            if values is not None and not readable(values["text"]):
-                error = "invalid_provider_output"
+            rejection = None
+            if values is not None:
+                rejection = (result.get("rejected") if isinstance(result, dict) else None)
+                rejection = rejection or output_problem(values["text"], chapter["original_text"] or "" if chapter else "")
+                if cancelled:
+                    rejection = "cancelled_before_save"
+                if not chapter or not readable(chapter["original_text"]):
+                    rejection = "missing_original"
+                if rejection:
+                    metrics.update(values["metrics"])
+                    error = rejection
 
             if skipped_error:
                 category = skipped_error
@@ -2610,17 +2659,23 @@ class Database:
                 telemetry = (job["model"], job["novel_id"], duration_seconds, original_chars, 0, 0, 0, False, category)
             elif error:
                 ambiguous = item["provider_started_at"] and not metrics.get("provider_finished_at")
-                category = "provider_outcome_unknown" if ambiguous else classify_failure_text(error)
+                category = rejection or ("provider_outcome_unknown" if ambiguous else classify_failure_text(error))
+                if values:
+                    conn.execute(
+                        f"UPDATE {self.table('translation_job_items')} SET actual_cost = COALESCE(actual_cost,0) + ?, "
+                        "input_tokens = ?, output_tokens = ? WHERE id = ?",
+                        (values["actual_cost"], values["input_tokens"], values["output_tokens"], item_id),
+                    )
                 if category == "provider_outcome_unknown":
                     error = category
                 conn.execute(
                     f"""
                     UPDATE {self.table('translation_job_items')}
-                    SET status = 'failed', error = ?, failure_category = ?, worker_id = NULL, claimed_at = NULL,
+                    SET status = ?, error = ?, failure_category = ?, worker_id = NULL, claimed_at = NULL,
                         heartbeat_at = NULL, lease_expires_at = NULL, finished_at = ?, updated_at = ?
                     WHERE id = ?
                     """,
-                    (error, category, now, now, item_id),
+                    ("cancelled" if cancelled else "failed", error, category, now, now, item_id),
                 )
                 telemetry = (job["model"], job["novel_id"], duration_seconds, original_chars, 0, 0, 0, False, category)
             else:
@@ -2661,6 +2716,10 @@ class Database:
                     """,
                     (values["input_tokens"], values["output_tokens"], values["actual_cost"], job["model"], now, now, item_id),
                 )
+                applied = build_prompt_payload(chapter["original_text"], None,
+                                               {**settings, "chapter_number": int(item["chapter_number"])})
+                missing = [name for name in applied["guidance"]["preferred"].values()
+                           if name.casefold() not in text.casefold()]
                 self._upsert_english_edition_conn(
                     conn,
                     job["novel_id"],
@@ -2671,7 +2730,7 @@ class Database:
                     edition_key=PROPOSAL_PREFIX + str(job_id) if proposal else "ai",
                     is_default=not proposal,
                     now=now,
-                    metadata={"model": job["model"], "job_id": str(job_id),
+                    metadata={"model": job["model"], "job_id": str(job_id), "missing_terms": missing,
                               "glossary_version": settings.get("glossary_version"),
                               "guidance_version": settings.get("guidance_version")},
                 )

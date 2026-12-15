@@ -2587,7 +2587,7 @@ async function openTranslate(novelId, params = new URLSearchParams()) {
           method: "POST", headers: {"Content-Type": "application/json"},
           body: JSON.stringify({glossary, style_guide, glossary_json, use_reference, use_previous_original, model}),
         });
-        result.textContent = `Chapter ${chapter} · ${preview.uses_reference ? "Original and Reference" : "Original only"}${preview.uses_previous_original ? " · Prior chapter excerpt included" : ""}\n\n${preview.instructions}`;
+        result.textContent = `Chapter ${chapter} · ${preview.uses_reference ? "Original and Reference" : "Original only"}${preview.uses_previous_original ? " · Prior chapter excerpt included" : ""}\n\n${preview.instructions}${preview.guidance.conflicts?.length ? "\n\nResolve conflicting translations before launch: " + preview.guidance.conflicts.join(", ") : ""}`;
       } catch (error) {
         result.textContent = error.message;
       } finally {
@@ -2706,6 +2706,7 @@ function translatePayload() {
     chapters: document.querySelector("#translateChapters").value,
     all_untranslated: selectionMode === "all-untranslated" || (selectionMode === "next-untranslated" && nextCountMode === "all"),
     model: document.querySelector("#model").value,
+    rolling_budget: true,
     max_total_budget: numberOrNull("#maxTotalBudget"),
     max_per_chapter_budget: numberOrNull("#maxPerChapterBudget"),
     retry_count: numberOrNull("#retryCount"),
@@ -2844,6 +2845,12 @@ async function estimateTranslation(event) {
     ...(estimate.invalid_tokens || []).map((item) => String(item)),
     ...(estimate.invalid_chapter_numbers || []).map((item) => `Chapter ${item}`),
   ];
+  const exclusions = (estimate.items || []).filter(row => !row.eligible).map(row =>
+    'Chapter ' + Number(row.chapter_number) + ' · ' + String(row.skip_reason || 'unavailable').replaceAll('_', ' '));
+  const budgetNote = (estimate.rolling_budget
+    ? '<p>One job reserves each request before sending. Unused funds return after a known charge. Uncertain charges stay reserved. The job pauses when the next request cannot fit.</p>' : '')
+    + (exclusions.length ? '<details><summary>Excluded chapters (' + exclusions.length + ')</summary><p>' +
+      exclusions.map(escapeHtml).join('<br>') + '</p></details>' : '');
   const largeWarning = Number(estimate.eligible_count || 0) >= 100
     ? `<div class="warning-panel"><strong>Large-job safety check</strong><p>Chapter count: ${estimate.selected_count}. Eligible count: ${estimate.eligible_count}. Estimated cost: $${Number(estimate.estimated_cost || 0).toFixed(4)}. Estimated duration: ${durationEstimateText(estimate.duration_estimate)}. Selected speed mode: ${titleCase(estimate.speed_preset || "balanced")}. Expected workers: ${estimate.expected_workers || 1}. Budget margin: ${budgetMarginText(estimate)}.</p><p>The existing bounded scheduler will create one persistent job with one item per chapter; workers process items independently and stay within global and per-job concurrency limits.</p></div>`
     : "";
@@ -2853,7 +2860,7 @@ async function estimateTranslation(event) {
   const coverageNote = estimate.reference_fill_count && Number(estimate.eligible_count || 0) <= 0
     ? `<p class="muted">Translation is not required for the selected Reference-fill chapters. Use the Build English Coverage action above.</p>`
     : "";
-  document.querySelector("#estimateResult").innerHTML = `<div class="metric-grid">${metric("Selected", estimate.selected_count)}${metric("Existing English", estimate.existing_english_count ?? estimate.already_translated_count ?? 0)}${metric("Can fill from Reference", estimate.reference_fill_count || 0)}${metric("Needs AI translation", estimate.needs_ai_translation_count ?? estimate.eligible_count)}${metric("Blocked", estimate.blocked_missing_source_count || 0)}${metric("Eligible", estimate.eligible_count)}${metric("Missing Original", missingOriginal)}${metric("Invalid chapters", estimate.invalid_chapter_count || 0)}${metric("Duplicates removed", estimate.duplicates_removed || 0)}${metric("Reference available", estimate.reference_available || 0)}${metric("Reference missing", referenceMissing)}${metric("Speed mode", titleCase(estimate.speed_preset || "balanced"))}${metric("Expected workers", estimate.expected_workers || 1)}${metric("Approx time", durationEstimateText(estimate.duration_estimate))}${metric("Approx cost", `$${Number(estimate.estimated_cost || 0).toFixed(4)}`)}${metric("Budget reservation", `$${Number(estimate.budget_reservation ?? estimate.estimated_cost ?? 0).toFixed(4)}`)}${metric("Largest chapter reservation", `$${Number(estimate.max_item_reservation || 0).toFixed(4)}`)}${metric("Glossary", estimate.glossary_version?.slice(0, 12) || "—")}${metric("Budget margin", budgetMarginText(estimate))}${metric("Original tokens", tokens.original_tokens ?? estimate.approx_input_tokens ?? 0)}${metric("Reference tokens", tokens.reference_tokens ?? 0)}${metric("Rules/glossary", tokens.instruction_glossary_tokens ?? 0)}${metric("Output tokens", tokens.estimated_output_tokens ?? estimate.approx_output_tokens ?? 0)}</div>${coverageNote}${invalidSummary.length ? `<p class="field-error">Invalid selection entries: ${escapeHtml(invalidSummary.join(", "))}</p>` : ""}${largeWarning}${allConfirmation}<p class="muted">${escapeHtml(estimate.pricing_note)} ${estimate.auto_optimize_speed ? "Speed is being optimized automatically within the configured worker bounds." : ""}</p>`;
+  document.querySelector("#estimateResult").innerHTML = `<div class="metric-grid">${metric("Selected", estimate.selected_count)}${metric("Existing English", estimate.existing_english_count ?? estimate.already_translated_count ?? 0)}${metric("Can fill from Reference", estimate.reference_fill_count || 0)}${metric("Needs AI translation", estimate.needs_ai_translation_count ?? estimate.eligible_count)}${metric("Blocked", estimate.blocked_missing_source_count || 0)}${metric("Eligible", estimate.eligible_count)}${metric("Missing Original", missingOriginal)}${metric("Invalid chapters", estimate.invalid_chapter_count || 0)}${metric("Duplicates removed", estimate.duplicates_removed || 0)}${metric("Reference available", estimate.reference_available || 0)}${metric("Reference missing", referenceMissing)}${metric("Speed mode", titleCase(estimate.speed_preset || "balanced"))}${metric("Expected workers", estimate.expected_workers || 1)}${metric("Approx time", durationEstimateText(estimate.duration_estimate))}${metric("Approx cost", `$${Number(estimate.estimated_cost || 0).toFixed(4)}`)}${metric(estimate.rolling_budget ? "Full queue maximum" : "Budget reservation", `$${Number(estimate.budget_reservation ?? estimate.estimated_cost ?? 0).toFixed(4)}`)}${metric("Largest chapter reservation", `$${Number(estimate.max_item_reservation || 0).toFixed(4)}`)}${metric("Glossary", estimate.glossary_version?.slice(0, 12) || "—")}${metric("Budget margin", budgetMarginText(estimate))}${metric("Original tokens", tokens.original_tokens ?? estimate.approx_input_tokens ?? 0)}${metric("Reference tokens", tokens.reference_tokens ?? 0)}${metric("Rules/glossary", tokens.instruction_glossary_tokens ?? 0)}${metric("Output tokens", tokens.estimated_output_tokens ?? estimate.approx_output_tokens ?? 0)}</div>${budgetNote}${coverageNote}${invalidSummary.length ? `<p class="field-error">Invalid selection entries: ${escapeHtml(invalidSummary.join(", "))}</p>` : ""}${largeWarning}${allConfirmation}<p class="muted">${escapeHtml(estimate.pricing_note)} ${estimate.auto_optimize_speed ? "Speed is being optimized automatically within the configured worker bounds." : ""}</p>`;
   document.querySelector("#confirmAllUntranslated")?.addEventListener("change", validateTranslateForm);
   validateTranslateForm();
 }
@@ -4079,9 +4086,13 @@ function statusBadge(status) {
 
 function renderJobDetail(job) {
   const items = job.items || [];
-  const visible = items.slice(0, 12);
+  const visible = items.filter(i => i.status === "failed" || i.status === "running")
+    .concat(items.filter(i => !["failed","running"].includes(i.status))).slice(0, 12);
+  const money = value => "$" + Number(value || 0).toFixed(5);
+  const spending = metric("Estimated", money(job.estimated_cost)) + metric("Charged", money(job.actual_cost))
+    + metric("Reserved", money(job.reserved_cost)) + metric("Available", job.remaining_budget == null ? "Uncapped" : money(job.remaining_budget));
   const throughput = jobThroughput(job);
-  return `<section class="panel job-detail"><div class="actions"><h2>Job ${job.id.slice(0, 8)}</h2><button type="button" data-copy-link="#/jobs/${job.id}">Copy Link</button></div><div class="metric-grid">${metric("Status", job.status)}${metric("Completed", `${job.completed_items || 0}/${job.total_items || 0}`)}${metric("Active workers", job.activity?.active_workers || 0)}${metric("Speed", throughput.summary)}${metric("Remaining", throughput.remaining)}${metric("Updated", timeAgo(job.updated_at))}</div><details open><summary>Advanced worker details</summary><div class="job-items">${visible.map((item) => `<span class="job-item">${item.chapter_number} ${escapeHtml(item.status || "")}${item.worker_id ? ` - ${escapeHtml(item.worker_id.slice(0, 8))}` : ""}${item.failure_category ? ` - ${escapeHtml(item.failure_category)}` : ""}</span>`).join("") || `<p class="muted">No items.</p>`}</div></details><section id="jobEditionReview" aria-label="Review new editions"><h2>Review new editions</h2><p role="status">Loading editions…</p></section></section>`;
+  return `<section class="panel job-detail"><div class="actions"><h2>Job ${job.id.slice(0, 8)}</h2><button type="button" data-copy-link="#/jobs/${job.id}">Copy Link</button></div><div class="metric-grid">${metric("Status", job.status)}${metric("Completed", `${job.completed_items || 0}/${job.total_items || 0}`)}${spending}${metric("Active workers", job.activity?.active_workers || 0)}${metric("Speed", throughput.summary)}${metric("Remaining", throughput.remaining)}${metric("Updated", timeAgo(job.updated_at))}</div><details open><summary>Advanced worker details</summary><div class="job-items">${visible.map((item) => `<span class="job-item">${item.chapter_number} ${escapeHtml(item.status || "")}${item.worker_id ? ` - ${escapeHtml(item.worker_id.slice(0, 8))}` : ""}${item.failure_category ? ` - ${escapeHtml(item.failure_category)}` : ""}</span>`).join("") || `<p class="muted">No items.</p>`}</div></details><section id="jobEditionReview" aria-label="Review new editions"><h2>Review new editions</h2><p role="status">Loading editions…</p></section></section>`;
 }
 
 async function loadJobEditions(jobId, offset = 0) {
@@ -4107,6 +4118,7 @@ async function loadJobEditions(jobId, offset = 0) {
         const edition = await api(`${url}/${chapter}`);
         if (!comparison.isConnected || Number(section.querySelector("#jobEditionChapter").value) !== chapter) return;
         comparison.innerHTML = `<h3>Chapter ${chapter} · ${escapeHtml(edition.metadata.model || page.model)}</h3>
+          ${edition.metadata.missing_terms?.length ? '<p role="status">Check missing spellings: ' + escapeHtml(edition.metadata.missing_terms.join(", ")) + '</p>' : ""}
           <p>Glossary ${escapeHtml(edition.metadata.glossary_version?.slice(0, 12) || "unrecorded")} · guidance ${escapeHtml(edition.metadata.guidance_version?.slice(0, 12) || "unrecorded")}</p>
           <details open><summary>New edition</summary><p class="edition-review-text">${escapeHtml(edition.text)}</p></details>
           ${edition.active.ok ? `<details><summary>Current active edition</summary><p class="edition-review-text">${escapeHtml(edition.active.text)}</p></details>` : "<p>No English edition is active for this chapter.</p>"}
@@ -4583,7 +4595,7 @@ function durationEstimateText(estimate) {
 function budgetMarginText(estimate) {
   const limit = numberOrNull("#maxTotalBudget");
   if (limit === null) return "No cap";
-  const remaining = limit - Number(estimate.budget_reservation ?? estimate.estimated_cost ?? 0);
+  const remaining = limit - Number(estimate.rolling_budget ? estimate.estimated_cost : estimate.budget_reservation ?? estimate.estimated_cost ?? 0);
   return remaining >= 0 ? `$${remaining.toFixed(4)} left` : `$${Math.abs(remaining).toFixed(4)} over`;
 }
 
@@ -4594,6 +4606,7 @@ function estimateExceedsBudget(estimate) {
   const eligible = Math.max(1, Number(estimate.eligible_count || 0));
   const cost = Number(estimate.budget_reservation ?? estimate.estimated_cost ?? 0);
   const largest = Number(estimate.max_item_reservation ?? cost / eligible);
+  if (estimate.rolling_budget) return estimate.within_budget === false;
   return estimate.within_budget === false || (total !== null && cost > total) || (per !== null && largest > per);
 }
 

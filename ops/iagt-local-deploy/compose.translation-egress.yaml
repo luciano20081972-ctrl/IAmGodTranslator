@@ -1,0 +1,9 @@
+# Apply only to the approved translation service, after the site and owner overlays.
+services:
+  app:
+    networks:
+      iagt-egress: {}
+networks:
+  iagt-egress:
+    name: iagt-egress
+    external: true

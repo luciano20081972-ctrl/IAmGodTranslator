@@ -36,7 +36,7 @@ except ModuleNotFoundError:
 
 from app.db import Database, PLATFORM_BACKUP_TABLE_NAMES, TranslationLaunchConflict
 from app import native_auth, owner_auth
-from app.translation_quality import NEW_MODELS, STANDARD_PRICES, build_prompt_payload, guidance_snapshot, model_pricing, request_limits, token_cost
+from app.translation_quality import InvalidTranslation, output_problem, NEW_MODELS, STANDARD_PRICES, build_prompt_payload, guidance_snapshot, model_pricing, request_limits, token_cost
 from app.content_import import payload_from_uploads
 from app.acquisition import ExecutionStrategy, FixtureNovelAdapter, RateLimitPolicy
 from app.recovery import parse_uploads, recovery_request, recovery_diagnostic, reference_diagnostic
@@ -196,6 +196,11 @@ class TranslationRunner:
                         None,
                         metrics,
                     )
+                except InvalidTranslation as exc:
+                    metrics["provider_finished_at"] = utc_now()
+                    metrics["provider_wait_seconds"] = time.perf_counter() - provider_started
+                    await asyncio.to_thread(self.store.finish_translation_item, job_id, item_id, worker_id,
+                                            exc.usage, metrics=metrics)
                 except Exception as exc:
                     metrics.setdefault("provider_wait_seconds", time.perf_counter() - provider_started)
                     # A direct 4xx rejection is distinguishable from a transport
@@ -1450,7 +1455,7 @@ def preview_translation_guidance(novel_id: str, chapter_number: int, response: R
             **snapshot, "chapter_number": chapter_number, "previous_original": previous,
         })
         model = payload.get("model") or (database.novel(novel_id) or {}).get("model") or "gpt-4o-mini"
-        _, reservation = request_limits(built, model_pricing(model))
+        _, reservation = request_limits(built, model_pricing(model), model)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {"chapter_number": chapter_number, "instructions": built["instructions"],
@@ -2519,7 +2524,9 @@ def translation_request(original: str, reference: str | None, settings: dict[str
     rates = settings.get("pricing") if settings.get("bounded_budget") else None
     rates = rates or model_pricing(model)
     payload = build_prompt_payload(original, reference, settings)
-    output_limit, reservation = request_limits(payload, rates)
+    if payload["guidance"]["conflicts"]:
+        raise ValueError("Resolve glossary conflicts in the chapter preview before submission.")
+    output_limit, reservation = request_limits(payload, rates, model)
     reserved = settings.get("item_budget_reservation")
     if reserved is not None and reservation > reserved:
         raise ValueError("Source or reference grew beyond the chapter's budget reservation. Estimate a new job.")
@@ -2530,11 +2537,12 @@ def translation_request(original: str, reference: str | None, settings: dict[str
     return request, rates, payload["metrics"]
 
 
-def translation_provider_result(response: Any, rates: dict[str, Any]) -> dict[str, Any]:
-    text = response.output_text
-    if getattr(response, "status", "completed") != "completed" or not text or not text.strip():
-        raise ValueError("Provider did not return a complete translated chapter.")
+def translation_provider_result(response: Any, rates: dict[str, Any], original="") -> dict[str, Any]:
+    text = getattr(response, "output_text", None) or ""
     usage = getattr(response, "usage", None)
+    if not all(type(getattr(usage, field, None)) is int and getattr(usage, field) >= 0
+               for field in ("input_tokens", "output_tokens")):
+        raise ValueError("Missing provider usage. Reconcile before resubmitting.")
     input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
     output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
     details = getattr(usage, "input_tokens_details", None)
@@ -2542,7 +2550,20 @@ def translation_provider_result(response: Any, rates: dict[str, Any]) -> dict[st
     written = min(input_tokens - cached, int(getattr(details, "cache_write_tokens", 0) or 0))
     cost = token_cost(input_tokens - cached - written, output_tokens, rates["input"], rates["output"])
     cost += token_cost(cached, 0, rates["cached_input"], 0) + token_cost(written, 0, rates["cache_write"], 0)
-    return {"text": text, "input_tokens": input_tokens, "output_tokens": output_tokens, "actual_cost": round(cost, 8)}
+    charge = {"input_tokens": input_tokens, "output_tokens": output_tokens, "actual_cost": round(cost, 8)}
+    def field(item, key):
+        return item.get(key) if isinstance(item, dict) else getattr(item, key, None)
+    output = getattr(response, "output", None) or []
+    if any(field(part, "type") == "refusal" or field(part, "refusal")
+           for message in output for part in [message, *(field(message, "content") or [])]):
+        problem = "provider_refusal"
+    elif getattr(response, "status", None) != "completed":
+        problem = "truncated_translation"
+    else:
+        problem = output_problem(text, original)
+    if problem:
+        raise InvalidTranslation(problem, {**charge, "rejected": problem})
+    return {"text": text, **charge}
 
 
 async def openai_translator_async(
@@ -2569,7 +2590,7 @@ async def openai_translator_async(
         if before_submit is not None:
             await before_submit()
         response = await asyncio.wait_for(client.responses.create(**request), timeout=timeout)
-    result = translation_provider_result(response, pricing)
+    result = translation_provider_result(response, pricing, original)
     result["metrics"] = {
         **metrics,
         "prompt_build_seconds": prompt_build_seconds,
@@ -2616,7 +2637,7 @@ def compact_exception(exc: Exception) -> str:
 
 def openai_translator(original: str, reference: str | None, settings: dict[str, Any]) -> dict[str, Any]:
     request, pricing, _ = translation_request(original, reference, settings)
-    return translation_provider_result(openai_client().responses.create(**request), pricing)
+    return translation_provider_result(openai_client().responses.create(**request), pricing, original)
 
 
 def build_prompt(original: str, reference: str | None, settings: dict[str, Any]) -> str:
