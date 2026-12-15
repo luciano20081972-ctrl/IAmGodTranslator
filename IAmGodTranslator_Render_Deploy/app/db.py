@@ -2275,7 +2275,8 @@ class Database:
                 prompt_estimated_output_tokens
             FROM {self.table('translation_job_items')}
             WHERE job_id = ?
-            ORDER BY chapter_number
+            ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'failed' THEN 1 ELSE 2 END, chapter_number
+            LIMIT 500
             """,
             (job_id,),
         ).fetchall()
