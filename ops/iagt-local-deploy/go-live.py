@@ -242,6 +242,10 @@ def check_settings(plan, service, model, name):
     require(not value.startswith("postgresql+"), "IAGT requires a libpq-compatible database URL.")
     pg_dsn(value, plan["postgres"], env.get("DB_SCHEMA") or "godtranslator_v10")
     pg_network(plan, service, model)
+    if plan.get("provider_credential_file"):
+        require(any(config.get("name") == "iagt-egress" and config.get("external")
+                    for key, config in model["networks"].items() if key in service["networks"]),
+                "Use the approved external iagt-egress network in the translation overlay.")
 
 
 def unique_object(pairs):

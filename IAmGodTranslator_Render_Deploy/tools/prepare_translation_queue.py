@@ -54,14 +54,21 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--apply", action="store_true", help="Add only the missing translation-queue columns.")
     mode.add_argument("--check-sequences", action="store_true", help="Read-only check of restored application ID sequences.")
+    parser.add_argument("--reading-progress", action="store_true", help="Check only the additive locator_json migration. Combine with --apply only after approval.")
     args = parser.parse_args()
+    if args.reading_progress and args.check_sequences:
+        parser.error("Select a single check.")
     if not os.getenv("DATABASE_URL") or not os.getenv("DB_SCHEMA"):
         parser.error("Set the approved DATABASE_URL and DB_SCHEMA explicitly.")
     db = Database()
     if db.config.backend != "postgres":
         parser.error("This operator check expects a PostgreSQL database.")
     try:
-        affected = check_sequences(db) if args.check_sequences else db.prepare_translation_queue(apply=args.apply)
+        if args.reading_progress:
+            with db.connect() as conn:
+                affected = db.prepare_reading_progress(conn, apply=args.apply)
+        else:
+            affected = check_sequences(db) if args.check_sequences else db.prepare_translation_queue(apply=args.apply)
     except Exception as exc:
         print(json.dumps({"ok": False, "error_type": type(exc).__name__, "sqlstate": getattr(exc, "sqlstate", None)}))
         return 1

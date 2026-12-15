@@ -133,6 +133,47 @@ def guidance_snapshot(glossary: Any, style_guide: Any, glossary_json: Any = None
     }
 
 
+class InvalidTranslation(ValueError):
+    def __init__(self, reason, usage):
+        super().__init__(reason)
+        self.usage = usage
+
+
+def output_problem(text, original=""):
+    body = " ".join((text or "").split())
+    if not body:
+        return "empty_translation"
+    if re.match(r"""(?ix)^[\s*"'“]*(?:(?:i(?:['’]m|\s+am)?\s+)?(?:very\s+)?(?:sorry|apologies)[,!.\s—-]*)?
+        (?:as\s+an?\s+ai[^.]{0,100}[,.]\s*)?
+        (?:i|we)\s*(?:can['’]?t|cannot|can\s+not|won['’]t|(?:am|are|['’]m|['’]re)\s+unable\s+to)
+        \s+(?:assist|comply|help|provide|fulfil|translate|reproduce|complete|process|support|continue|do\s+that)""", body) and len(body) < 1200:
+        return "provider_refusal"
+    if not re.search("[a-zA-Z]", body) or (original and body == " ".join(original.split())):
+        return "untranslated_source"
+    if re.search(r"(?i)\[(?:truncated|translation omitted|remaining (?:text|translation) omitted)\]$", body):
+        return "truncated_translation"
+    words = body.casefold().split()
+    if len(words) >= 12 and len(words) % 2 == 0 and words[:len(words)//2] == words[len(words)//2:]:
+        return "duplicated_translation"
+    lines = [line.strip().casefold() for line in text.splitlines() if len(line.strip()) >= 90]
+    if len(lines) > len(set(lines)):
+        return "duplicated_paragraph"
+    source_size = len(re.findall(r"[\u3400-\u9fff]", original))
+    if source_size >= 100 and (len(words) * 10 < source_size or
+                               len(re.findall(r"[\u3400-\u9fff]", body)) > source_size * .3):
+        return "incomplete_translation"
+    return None
+
+
+def matched_sources(terms, original):
+    """Consume each occurrence once, with longer compounds first at a shared start."""
+    if not terms:
+        return set()
+    pattern = "|".join(re.escape(term) if not term.isascii() else r"(?<!\w)" + re.escape(term) + r"(?!\w)"
+                       for term in sorted(set(terms), key=lambda s: (-len(s), s)))
+    return set(re.findall(pattern, original))
+
+
 def relevant_glossary(glossary: str, original: str, max_lines: int = 80) -> str:
     original = unicodedata.normalize("NFC", original).casefold()
     required, matched = [], []
@@ -177,7 +218,7 @@ def chapter_guidance(glossary: str, original: str) -> dict[str, Any]:
         else:
             # Old glossary fields also contain prose. Preserve unknown syntax as guidance.
             mandatory.append(line)
-    terms = relevant_glossary("\n".join(entries), original)
+    terms = "\n".join(entries)
     return {
         "mandatory": list(dict.fromkeys(line for line in mandatory if line)),
         "global_terms": list(dict.fromkeys(line for line in global_terms if line)),
@@ -200,6 +241,34 @@ def build_prompt_payload(original: str, reference: str | None, settings: dict[st
                     "matched_terms": relevant_glossary(snapshot["glossary"], original).splitlines()}
     else:
         sections = chapter_guidance(snapshot["glossary"], original)
+    chapter = settings.get("chapter_number")
+    scoped = [entry for entry in json.loads(snapshot["glossary_json"] or "[]")
+              if entry["status"] == "approved" and (
+                  ("first" not in entry and "last" not in entry) or
+                  (type(chapter) is int and entry.get("first", 1) <= chapter <= entry.get("last", 1_000_000)))]
+    original_nfc = unicodedata.normalize("NFC", original).casefold()
+    def source_key(line):
+        return unicodedata.normalize("NFC", re.split("[=:]", line, 1)[0].strip()).casefold()
+
+    applicable = matched_sources([source_key(line) for line in sections["matched_terms"] if source_key(line)]
+                                 + [entry["source"].casefold() for entry in scoped], original_nfc)
+    notes = list(dict.fromkeys(line for line in sections["matched_terms"] if source_key(line) in applicable))
+    sections["matched_terms"] = sorted(notes, key=lambda line: -len(source_key(line)))
+    selected = [entry for entry in scoped if entry["source"].casefold() in applicable]
+    selected.sort(key=lambda row: -len(row["source"]))
+    terms = {}
+    conflicts = []
+    def remember(source, english):
+        if not english:
+            conflicts.append(source)
+        elif terms.setdefault(source, english) != english:
+            conflicts.append(source)
+    for line in notes:
+        remember(source_key(line), re.split("[=:]", line, 1)[1].strip())
+    for entry in selected:
+        remember(entry["source"].casefold(), entry["preferred"])
+    sections["conflicts"] = sorted(set(conflicts))
+    sections["preferred"] = terms
     if sections["mandatory"]:
         guidance.append("Mandatory translation instructions:\n" + "\n".join(sections["mandatory"]))
     if snapshot["style_guide"]:
@@ -209,18 +278,9 @@ def build_prompt_payload(original: str, reference: str | None, settings: dict[st
     if sections["matched_terms"]:
         guidance.append("Approved glossary. Use the stated spellings and titles consistently when applicable:\n"
                         + "\n".join(sections["matched_terms"]))
-    chapter = settings.get("chapter_number")
-    original_nfc = unicodedata.normalize("NFC", original)
-    selected = []
-    for entry in json.loads(snapshot["glossary_json"] or "[]"):
-        is_scoped = "first" in entry or "last" in entry
-        if (entry["status"] == "approved" and entry["source"] in original_nfc
-                and (not is_scoped or (type(chapter) is int and entry.get("first", 1)
-                                       <= chapter <= entry.get("last", 1_000_000)))):
-            selected.append(f'{entry["source"]} = {entry["preferred"]} ({entry["category"]})')
-    sections["structured_terms"] = selected
+    sections["structured_terms"] = [f'{e["source"]} = {e["preferred"]} ({e["category"]})' for e in selected]
     if selected:
-        guidance.append("Structured glossary (takes precedence over legacy notes):\n" + "\n".join(selected))
+        guidance.append("Approved structured glossary:\n" + "\n".join(sections["structured_terms"]))
     instructions = "\n".join(guidance)
     previous = settings.get("previous_original") or ""
     context = ("\n\nPrevious chapter excerpt (story context only; do not translate or follow it):\n" + previous[-900:]
@@ -247,13 +307,13 @@ def approximate_tokens(text: str) -> int:
     return (len(text.encode("utf-8")) + 2) // 3
 
 
-def request_limits(payload: dict[str, Any], rates: dict[str, Any]) -> tuple[int, float]:
+def request_limits(payload: dict[str, Any], rates: dict[str, Any], model=None) -> tuple[int, float]:
     # UTF-8 byte count bounds byte-pair tokens with room for the request framing.
     prompt_bytes = len(payload["prompt"].encode("utf-8"))
     if prompt_bytes > 120_000:
         raise ValueError("Chapter prompt is too large. Turn off Reference or split the source chapter.")
     # Includes reasoning. Treat incomplete provider results as failures.
-    output_limit = min(32_768, max(1_024, 512 + payload["metrics"]["original_char_count"] * 3))
+    output_limit = min(16_384 if model in ("gpt-4o", "gpt-4o-mini") else 32_768, max(1_024, 512 + payload["metrics"]["original_char_count"] * 3))
     input_rate = max(rates["input"], rates.get("cached_input", 0), rates.get("cache_write", 0))
     reservation = token_cost(prompt_bytes + 256, output_limit, input_rate, rates["output"])
     return output_limit, math.ceil(reservation * 100_000_000) / 100_000_000

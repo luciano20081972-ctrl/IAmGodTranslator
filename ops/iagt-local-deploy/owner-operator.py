@@ -281,6 +281,15 @@ def private_direct_settings(core, plan, item, config, host, networks):
     return secret(KEY_TARGET)
 
 
+def check_translation_network(core, networks):
+    name = "iagt-egress"
+    require(name in networks, "Missing dedicated translation network. Stop before replacing the incumbent.")
+    info = json.loads(core.run([*core.DOCKER, "network", "inspect", "--", name], "Translation egress"))
+    require(len(info) == 1 and info[0]["Id"] == networks[name]["NetworkID"]
+            and info[0]["Driver"] == "bridge" and info[0]["Internal"] is False,
+            "Translation egress must be the pinned non-internal bridge.")
+
+
 def direct_candidate(core, plan, store_id, *, for_rollback=False):
     direct = plan["direct"]
     name = direct["candidate"]
@@ -298,6 +307,8 @@ def direct_candidate(core, plan, store_id, *, for_rollback=False):
         original_key = private_direct_settings(core, plan, incumbent, config, host, networks)
         desired = direct.get("credential_file")
         require(original_key in {None, desired}, "The approved credential path differs from the incumbent mount.")
+        if desired or original_key:
+            check_translation_network(core, networks)
         if desired:
             protected_credential(desired)
         if desired and not original_key:

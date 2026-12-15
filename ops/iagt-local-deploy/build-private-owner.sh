@@ -51,7 +51,7 @@ timeout 110 docker run --rm --network none --read-only --cap-drop ALL \
   -e "RENDER_GIT_COMMIT=$sha" "$store_id" python /rehearse_image.py "$sha" "$build"
 
 # Assemble the existing private-owner launcher bundle, without build caches, secret files, or fixture state.
-for file in Invoke-IagtPrivateOwner.ps1 OPERATOR-RECEIPTS.md go-live.py owner-operator.py owner-credential.py compose.private-owner.yaml private-owner.plan.example.json; do
+for file in Invoke-IagtPrivateOwner.ps1 OPERATOR-RECEIPTS.md go-live.py owner-operator.py owner-credential.py compose.private-owner.yaml compose.translation-egress.yaml private-owner.plan.example.json; do
   cp "$ops/$file" "$out/$file"
 done
 cp "$ops/PRIVATE-OWNER-START-HERE.md" "$out/START-HERE.md"

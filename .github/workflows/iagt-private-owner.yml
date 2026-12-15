@@ -2,7 +2,7 @@ name: IAGT private-owner HTTPS and PostgreSQL 18
 
 on:
   pull_request:
-    branches: [codex/iagt-local-deploy-prep, codex/iagt-continuous-delivery-integration-01, codex/iagt-owner-translation-execution, codex/iagt-verified-release-artifact, codex/iagt-translation-evaluation-01, codex/iagt-translation-consolidation-01]
+    branches: [codex/iagt-local-deploy-prep, codex/iagt-continuous-delivery-integration-01, codex/iagt-owner-translation-execution, codex/iagt-verified-release-artifact, codex/iagt-translation-evaluation-01, codex/iagt-translation-consolidation-01, codex/iagt-ccs02-docker-oom-default]
     paths: ['IAmGodTranslator_Render_Deploy/**', 'GodTranslator_Desktop_Companion/**', 'ops/iagt-local-deploy/**', '.github/workflows/iagt-private-owner.yml']
 
 permissions:
@@ -52,17 +52,20 @@ jobs:
           python IAmGodTranslator_Render_Deploy/tools/qa_private_owner.py
           python IAmGodTranslator_Render_Deploy/tools/qa_native_auth.py
           python ops/iagt-local-deploy/tests/check_owner.py
+      - name: Check translation acceptance and rolling limits
+        working-directory: IAmGodTranslator_Render_Deploy
+        run: python -B -m unittest tools.test_reliability -v
       - name: Verify owner-approved translation with a mocked provider
         run: python IAmGodTranslator_Render_Deploy/tools/qa_owner_translation_execution.py
 
   website-gates:
-    if: github.base_ref == 'codex/iagt-owner-translation-execution' || github.base_ref == 'codex/iagt-verified-release-artifact' || github.base_ref == 'codex/iagt-translation-evaluation-01' || github.base_ref == 'codex/iagt-translation-consolidation-01'
+    if: github.base_ref == 'codex/iagt-owner-translation-execution' || github.base_ref == 'codex/iagt-verified-release-artifact' || github.base_ref == 'codex/iagt-translation-evaluation-01' || github.base_ref == 'codex/iagt-translation-consolidation-01' || github.base_ref == 'codex/iagt-ccs02-docker-oom-default'
     uses: ./.github/workflows/a2-release-gates.yml
     with:
       review_sha: ${{ github.event.pull_request.head.sha }}
 
   desktop-gates:
-    if: github.base_ref == 'codex/iagt-owner-translation-execution' || github.base_ref == 'codex/iagt-verified-release-artifact' || github.base_ref == 'codex/iagt-translation-evaluation-01' || github.base_ref == 'codex/iagt-translation-consolidation-01'
+    if: github.base_ref == 'codex/iagt-owner-translation-execution' || github.base_ref == 'codex/iagt-verified-release-artifact' || github.base_ref == 'codex/iagt-translation-evaluation-01' || github.base_ref == 'codex/iagt-translation-consolidation-01' || github.base_ref == 'codex/iagt-ccs02-docker-oom-default'
     uses: ./.github/workflows/iagt-desktop-delivery.yml
     with:
       review_sha: ${{ github.event.pull_request.head.sha }}
